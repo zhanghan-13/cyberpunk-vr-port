@@ -267,7 +267,7 @@ fn world_marker_vertex_shaders_alike() {
             Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         };
-        let params = [cbv(1), cbv(5), cbv(7)];
+        let params = [cbv(1), cbv(5), cbv(7), cbv(0)];
         let desc = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: params.len() as u32,
             pParameters: params.as_ptr(),
@@ -321,15 +321,18 @@ fn world_marker_vertex_shaders_alike() {
         for eye in [0i32, 1, 2] {
             for (n, row2) in objects.iter().enumerate() {
                 for marker in [538012.0f32, 1.0] {
-                    // CameraShaderConsts: the 53 engine rows, the eye, padding, the marker camera
+                    // CameraShaderConsts: 2.51: dynamic depth and eye at byte offsets 848 and 852.
                     let mut camera = rows(201 + n as u32, 53, &[(0, [1.2, 0.05, 0.02, 0.3]), (1, [0.03, 1.6, -0.01, -0.2]), (2, [0.0, 0.01, 0.4, 0.5]), (3, [0.0, 0.0, 0.05, 1.0])]);
-                    camera.push(f32::from_bits(eye as u32));
-                    camera.extend([0.0; 3]);
+                    camera.extend([0.0, f32::from_bits(eye as u32), 0.0, 0.0]);
                     camera.extend([1.0, -2.0, 0.5, marker, 0.99, 0.1, 0.0, 0.0, -0.1, 0.99, 0.05, 0.0, 0.02, 0.0, 0.999, 0.0, 1.4, 1.9, 0.01, -0.02]);
                     let object = rows(301 + n as u32, 7, &[(0, [1.1, 0.1, 0.0, 3.0]), (1, [-0.1, 0.9, 0.0, -2.0]), (2, *row2)]);
                     let material = rows(401 + eye as u32, 32, &[(1, [0.045, 0.6, 0.025, 0.0]), (2, [-0.03, 0.0, 0.0, 0.0])]);
                     let cbvs = [b.constants(&floats(&camera)), b.constants(&floats(&object)), b.constants(&floats(&material))];
-                    let args = [Arg::Cbv(0, &cbvs[0]), Arg::Cbv(1, &cbvs[1]), Arg::Cbv(2, &cbvs[2])];
+                    // GlobalShaderConsts[32].x selects the stereo path.
+                    let mut global = [0u8; 528];
+                    global[512] = u8::from(eye != 0);
+                    let globals = b.constants(&global);
+                    let args = [Arg::Cbv(0, &cbvs[0]), Arg::Cbv(1, &cbvs[1]), Arg::Cbv(2, &cbvs[2]), Arg::Cbv(3, &globals)];
                     let mut results = Vec::new();
                     for code in [bench::code(&strict), bench::dxil(rust), bench::code(&fast)] {
                         results.push(b.stream_out(&root, code, &layout, &vertex_bytes, 36, &captured, &args));

@@ -262,7 +262,7 @@ const SHADERS: &[Shader] = &[
         out: "camera_source_resolve_cs",
         bindings: &[(0, Reg::B(0)), (1, Reg::T(0)), (2, Reg::T(1)), (3, Reg::U(0)), (4, Reg::S(0))],
     },
-    // world_markers.rs: the engine's constant buffers at its registers (b1 camera, b5 object, b7 material)
+    // world_markers.rs: the engine's constant buffers at its registers (b0 stereo flag, b1 camera, b5 object, b7 material)
     Shader { entry: "world_markers::sprite_main", out: "world_marker_sprite_vs", bindings: &[(1, Reg::B(1)), (5, Reg::B(5))] },
     Shader {
         entry: "world_markers::procedural_main",
@@ -272,17 +272,17 @@ const SHADERS: &[Shader] = &[
     Shader {
         entry: "world_markers::sprite_stereo_main",
         out: "world_marker_sprite_stereo_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::text_stereo_main",
         out: "world_marker_text_stereo_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::sprite_stereo_z_main",
         out: "world_marker_sprite_stereo_z_vs",
-        bindings: &[(1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
+        bindings: &[(0, Reg::B(0)), (1, Reg::B(1)), (5, Reg::B(5)), (7, Reg::B(7))],
     },
     Shader {
         entry: "world_markers::sprite_stereo_one_main",
