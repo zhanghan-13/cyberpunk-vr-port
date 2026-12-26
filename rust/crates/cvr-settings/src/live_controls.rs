@@ -283,6 +283,15 @@ unsafe fn subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool {
     unsafe { cvr_cpp_settings_parse_subsystem(which, line, s) }
 }
 
+/// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
+/// must be selected explicitly, so out-of-range values fall back to fixed.
+pub fn movement_speed_mode(value: i32) -> i32 {
+    match value {
+        1 | 2 => value,
+        _ => 0,
+    }
+}
+
 /// One line (a C string, at most 127 bytes and its newline), as the C++ loop body took it.
 #[allow(unused_assignments, unused_mut, unused_variables)]
 pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mut c_void) {
@@ -1077,8 +1086,8 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrMovementSource = intValue;
                 break 'line;
             }
-            if (scan(line, c"xr_movement_speed_mode = %d", &[ptr(&mut intValue)]) == 1i32) {
-                v.xrMovementSpeedMode = intValue;
+            if try_parse_int_key(line, c"xr_movement_speed_mode", &mut intValue) {
+                v.xrMovementSpeedMode = movement_speed_mode(intValue);
                 break 'line;
             }
             if (scan(line, c"xr_sprint_mode = %d", &[ptr(&mut intValue)]) == 1i32) {
@@ -1379,6 +1388,25 @@ mod migration_tests {
     fn zeroed_values() -> LiveControlsValues {
         // SAFETY: plain numeric fields.
         unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn movement_modes_survive_ini_reload_and_unknown_values_use_fixed() {
+        let mut v = zeroed_values();
+        for (line, expected) in [
+            (c"xr_movement_speed_mode=1", 1),
+            (c"xr_movement_speed_mode = 2", 2),
+            (c"xr_movement_speed_mode=0", 0),
+            (c"xr_movement_speed_mode=2", 2),
+            (c"xr_movement_speed_mode=3", 0),
+            (c"xr_movement_speed_mode=-1", 0),
+            (c"xr_movement_speed_mode=2", 2),
+            (c"xr_movement_speed_mode=invalid", 0),
+        ] {
+            // SAFETY: a static C string and the same null subsystem as the ini tests.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(v.xrMovementSpeedMode, expected);
+        }
     }
 
     #[test]

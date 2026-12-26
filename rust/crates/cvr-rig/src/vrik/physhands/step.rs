@@ -315,7 +315,8 @@ pub unsafe fn before_simulate(sc: P, dt: f32) {
     {
         let p = player_pos();
         let d2: f32 = (0..3).map(|k| (p[k] - LAST_ENTITY[k]) * (p[k] - LAST_ENTITY[k])).sum();
-        if LAST_ENTITY_VALID && d2 > TELEPORT_STEP * TELEPORT_STEP {
+        if super::COMFORT_STEP.swap(false, core::sync::atomic::Ordering::AcqRel)
+            || (LAST_ENTITY_VALID && d2 > TELEPORT_STEP * TELEPORT_STEP) {
             PUT_UNTIL = tick + TELEPORT_PUT_MS;
             PUT_FROM = tick;
             // Drop any static near-list pointers from the old sector immediately on teleport.

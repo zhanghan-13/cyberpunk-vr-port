@@ -2910,6 +2910,15 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
                 c"Same as right-handed: only triggers and grips move to the weapon hand.\nLeft stick walks: buttons mirrored, sticks unchanged.\nLeft stick turns: buttons and sticks both mirrored.",
             );
         }
+        changed |= ui::combo_z(
+            c"Movement mode",
+            &mut st.xrMovementSpeedMode,
+            b"Fixed\0Analog\0Teleport (on foot)\0\0",
+        );
+        ui::tooltip(
+            c"Fixed keeps one speed. Analog follows stick travel.\nTeleport uses headset facing. Push the move stick to aim (0.4-5 m).\nRelease to teleport or click the stick to cancel. Driving and swimming stay continuous.",
+        );
+        ui::begin_disabled(st.xrMovementSpeedMode == 2);
         let mut move_source = st.xrMovementSource;
         if !(0..=3).contains(&move_source) {
             move_source = (st.xrMovementControl != 0) as i32;
@@ -2934,13 +2943,8 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(
             c"Hold the left stick forward: holding the stick at the stop sprints (default).\nClick the left stick: clicking sprints until the stick is released.",
         );
-        let mut analog_movement = st.xrMovementSpeedMode == 1;
-        if ui::checkbox(c"Analog movement", &mut analog_movement) {
-            st.xrMovementSpeedMode = analog_movement as i32;
-            changed = true;
-        }
-        ui::tooltip(c"On: speed follows left-stick travel. Off: fixed-speed movement (default).\nVehicle controls keep their existing response.");
-        ui::begin_disabled(!analog_movement);
+        ui::end_disabled();
+        ui::begin_disabled(st.xrMovementSpeedMode != 1);
         let mut left_deadzone = (st.xrLeftStickDeadzone * 100.0 + 0.5) as i32;
         let mut right_deadzone = (st.xrRightStickDeadzone * 100.0 + 0.5) as i32;
         let mut full_input = (st.xrMaxInputThreshold * 100.0 + 0.5) as i32;

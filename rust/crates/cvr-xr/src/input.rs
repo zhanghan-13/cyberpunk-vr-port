@@ -174,6 +174,8 @@ static FINGERS: Mutex<[cvr_input::trigger::FingerPull; 2]> = Mutex::new([cvr_inp
 /// The session is not focused any more: the PSVR2 system button and the D-pad shift are released; a stopped or
 /// unfocused session may not publish another frame, so a held pull is released too.
 pub fn focus_lost() {
+    TELEPORT_INPUT_UNTIL.store(0, Ordering::Release);
+    cvr_body::teleport::publish(None);
     let g = INPUT.lock.lock();
     let c = INPUT.controller.get(&g);
     c.psvr2_system_available = false;
@@ -519,7 +521,7 @@ unsafe fn read_bool(session: xr::Session, action: u64, path: u64) -> bool {
     ok && st.is_active.into_raw() != 0 && st.current_state.into_raw() != 0
 }
 #[cfg(not(test))]
-unsafe fn read_vec2(session: xr::Session, action: u64, path: u64) -> (f32, f32) {
+unsafe fn read_vec2(session: xr::Session, action: u64, path: u64) -> Option<(f32, f32)> {
     let mut st = xr::ActionStateVector2f {
         ty: xr::StructureType::ACTION_STATE_VECTOR2F,
         next: core::ptr::null_mut(),
@@ -531,10 +533,18 @@ unsafe fn read_vec2(session: xr::Session, action: u64, path: u64) -> (f32, f32) 
     // SAFETY: the caller's live session.
     let ok = unsafe { xrGetActionStateVector2f(session, &get_info(action, path), &mut st) }.into_raw() >= 0;
     if ok && st.is_active.into_raw() != 0 {
-        (st.current_state.x, st.current_state.y)
+        Some((st.current_state.x, st.current_state.y))
     } else {
-        (0.0, 0.0)
+        None
     }
+}
+
+// XInput may poll an old snapshot repeatedly. An inactive OpenXR action
+// reports zero axes, which must never be mistaken for a deliberate release.
+static TELEPORT_INPUT_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn teleport_input_live() -> bool {
+    cvr_body::teleport::now_ms() < TELEPORT_INPUT_UNTIL.load(Ordering::Acquire)
 }
 
 static TRIANGLE_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -563,6 +573,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let session = xr::Session::from_raw(a.session);
         let mut chord = Chord::default();
         let mut trigger_active = [false; 2];
+        let mut stick_active = [false; 2];
         let mut left_click_valid = false;
         if f.gameplay_active {
             for (i, u) in ui.iter_mut().enumerate() {
@@ -576,7 +587,9 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 if fingers >= 0 {
                     grip = if fingers != 0 { 1.0 } else { 0.0 };
                 }
-                let (stick_x, stick_y) = read_vec2(session, a.thumbstick, path);
+                let stick = read_vec2(session, a.thumbstick, path);
+                stick_active[i] = stick.is_some();
+                let (stick_x, stick_y) = stick.unwrap_or_default();
                 let (click, click_active) = read_bool_active(session, a.thumbstick_click, path);
                 if i == 0 {
                     left_click_valid = click_active;
@@ -860,6 +873,20 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         // The pulls sampled under the input lock, from the published state (with the gameplay actions or without).
         let g = INPUT.lock.lock();
         let finger_input = f.gameplay_active && f.sync_ok && focused && !menu && !captured;
+        if cvr_settings::lc!(xrMovementSpeedMode) == cvr_body::teleport::MODE {
+            let hand = usize::from(cvr_settings::lc!(xrLeftHanded) != 0
+                && cvr_input::handedness::trades_sticks(cvr_settings::lc!(xrLeftHandedBindings)));
+            // A D-pad chord can consume the entire movement axis, in
+            // particular when the sticks are swapped. That zero isn't release.
+            let chord_or_click = ui[hand].stick_click || ui[0].stick_click || chord.dpad_used
+                || chord.triangle_shift || chord.thumbrest_shift;
+            if finger_input && stick_active[hand] && !chord_or_click && f.pose_valid[hand] {
+                TELEPORT_INPUT_UNTIL.store(cvr_body::teleport::now_ms() + 120, Ordering::Release);
+            } else {
+                TELEPORT_INPUT_UNTIL.store(0, Ordering::Release);
+                cvr_body::teleport::publish(None);
+            }
+        }
         let published = INPUT.controller.get(&g);
         if f.gameplay_active {
             *published = *ctrl;

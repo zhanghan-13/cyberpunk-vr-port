@@ -575,7 +575,14 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         // The lobby's curtain, and its intro's picture in that dark, are in the frame itself: with the curtain shut
         // only the separate quads go.
         let curtain_shut = crate::menu_lobby::curtain() >= 1.0;
-        let menu_blink = if c.mono_dark {
+        // EyeCopy can still succeed without a render-target view, in which
+        // case its eyelid pass is skipped. Never acknowledge such a frame.
+        let teleport = cvr_body::teleport::blink().token(cvr_body::teleport::now_ms())
+            .filter(|_| swaps.len() == 2 && swaps.iter().all(|s| {
+                s.image_count > 0 && s.rtv_count >= s.image_count && !s.rtvs.is_null()
+                    && core::slice::from_raw_parts(s.rtvs, s.image_count as usize).iter().all(|&h| h != 0)
+            }));
+        let menu_blink = if c.mono_dark || teleport.is_some() {
             1.0
         } else {
             cvr_vrmenu_blink_closure()
@@ -788,6 +795,15 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             c.end.acquired_eyes[eye] = eye < view_count && acquired_eyes[eye];
         }
         c.end.eye_sources = eye_sources;
-        cycle_end(&c.end, c.fence, &depth)
+        let accepted = cycle_end(&c.end, c.fence, &depth);
+        if let Some(token) = teleport {
+            if accepted && c.end.should_render && !c.end.menu_rect_active && !c.mono_dark
+                && !c.end.fg_synthetic && !reuse_images && view_count == 2
+                && c.end.acquired_eyes == [true, true]
+            {
+                cvr_body::teleport::blink().submitted(token, c.end.present_serial);
+            }
+        }
+        accepted
     }
 }

@@ -108,6 +108,14 @@ struct LocatedCameraFrame {
     body_base_world: [f32; 3],
 }
 
+/// One coherent centre pose, available even before the player first draws a gun.
+pub(crate) fn located_camera() -> Option<([f32; 3], [f32; 4])> {
+    let mut frame = LocatedCameraFrame::default();
+    // SAFETY: a correctly sized output for the camera link's seqlocked read.
+    let have_frame = unsafe { cvr_camera_located_frame_read(&mut frame) };
+    (have_frame && frame.sequence != 0).then_some((frame.world_pos, frame.world_quat))
+}
+
 /// The recording worker's current node view (render_tls.rs).
 fn current_node_view() -> usize {
     crate::render_tls::current_node_view()

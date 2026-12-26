@@ -1,5 +1,13 @@
 # CyberpunkVR Port
 
+> **Experimental fork · On-foot teleport** — [中文说明与验证范围](docs/comfort-teleport.zh-CN.md)
+>
+> Based on upstream 0.3.2 for PC 2.51. Open **Settings → Controls → Movement & Comfort → Movement mode**
+> and choose **Teleport (on foot)**. Push the movement stick in any direction to preview a grounded
+> step relative to the headset. Stick travel sets the distance (0.4–5 m). Release on green to move,
+> click to cancel. Turning is configured separately. Vehicles, swimming, scripted motion and abilities
+> can still move the view continuously. Single-player only. Tested offline, pending in-game verification.
+
 A full 6DoF **VR mod for Cyberpunk 2077**. Both eyes are rendered by the engine itself, the headset is tracked
 through OpenXR, and the motion controllers drive a full-body avatar with physics hands: you aim the real gun, pull
 the magazine out by hand, swing the blade, grab the steering wheel and pick things up.

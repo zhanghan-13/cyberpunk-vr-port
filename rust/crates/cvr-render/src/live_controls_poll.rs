@@ -1169,7 +1169,7 @@ fn apply(v: &mut LiveControlsValues, sub: &Subsystems) {
         v.xrMovementSource = b(v.xrMovementControl != 0);
     }
     lc_set!(xrMovementSource, v.xrMovementSource);
-    lc_set!(xrMovementSpeedMode, b(v.xrMovementSpeedMode == 1));
+    lc_set!(xrMovementSpeedMode, v.xrMovementSpeedMode);
     lc_set!(xrSprintMode, b(v.xrSprintMode == 1));
     // SAFETY: Rust's own functions under their C names.
     let (left, right, full) = unsafe {

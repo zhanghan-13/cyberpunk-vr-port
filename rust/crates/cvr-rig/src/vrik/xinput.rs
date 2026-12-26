@@ -644,6 +644,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let st = &mut *state;
     let mut vr = VrController::default();
     if lc.xinput_hook == 0 || !super::xr_calls::controller_state(&mut vr) {
+        cvr_body::teleport::publish(None);
         m.close_trigger_route();
         cvr_cpp_xr_set_shared_slot(K_RIGHT_SECONDARY_BTN, 0.0);
         m.sense_event(false, false);
@@ -746,6 +747,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         st.pad.buttons &= !0x4000;
     }
     if cvr_cpp_vrui_captures_input() {
+        cvr_body::teleport::publish(None);
         m.close_trigger_route();
         m.scanner_latch = false;
         st.pad = Gamepad::default();
@@ -874,6 +876,17 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
 
     // MENU-ONLY: the grips stand in for the shoulders, a squeeze that starts inside the menu.
     let in_braindance = cvr_cpp_in_braindance();
+    // Take only the movement stick, after the handedness swap and before the
+    // fixed-speed tiers. In a vehicle (including car combat) it is also a pedal.
+    let teleport = lc.movement_speed_mode == cvr_body::teleport::MODE
+        && gameplay_screen && !in_braindance && !bd_active
+        && !map_sticks && !in_water && !cvr_cpp_ladder_active()
+        && !native_owns_turn(mounted, vehicle_state, false)
+        && !cvr_cpp_lobby_world_shown() && !cvr_cpp_device_cam_active()
+        && g_VRLocomotionState != 9 && cvr_cpp_pose_scene_tier() < 3;
+    if !teleport {
+        cvr_body::teleport::publish(None);
+    }
     let mut menu_open_for_grip_shoulders = (menu_mode != 0 || in_braindance) && !cvr_cpp_lobby_world_shown();
     if !menu_open_for_grip_shoulders && !cvr_cpp_lobby_world_shown() {
         let sh = cvr_cpp_shot_shared();
@@ -1327,6 +1340,23 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_xr_set_shared_slot(K_DUAL_WIELD_ACTIVE, v);
     }
 
+    if teleport {
+        let valid = if left_handed && trades_sticks(lc.left_handed_bindings) {
+            physical.right_hand_valid
+        } else {
+            physical.left_hand_valid
+        };
+        let cancel = menu_capture || ui_popup_open
+            || vr.buttons & (LEFT_THUMB | 0x8000) != 0 || !valid || scanner_active
+            || !super::xr_calls::session_focused() || vr.psvr2_dpad_shift;
+        cvr_body::teleport::publish((!cancel).then_some([vr.left_thumb_x, vr.left_thumb_y]));
+        vr.left_thumb_x = 0.0;
+        vr.left_thumb_y = 0.0;
+        st.pad.thumb_lx = 0;
+        st.pad.thumb_ly = 0;
+        st.pad.buttons &= !LEFT_THUMB;
+        m.click_sprint = false;
+    }
     // Left stick = pure locomotion (never hijacked by scanner quickhack navigation, which previously zeroed only `ly`
     // and let `MoveTiers` amplify residual radial `lx` into full-speed sideways strafing!).
     let analog_movement = use_analog_movement(lc.movement_speed_mode, g_isInVehicle);
@@ -1486,7 +1516,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             let clicks = core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_LeftStickClicks));
             let clicked = m.clicks_seen >= 0 && clicks != m.clicks_seen;
             m.clicks_seen = clicks;
-            if sprint_mode == 1 {
+            if sprint_mode == 1 && !teleport {
                 // Keep click-sprint armed across dashes, slides (even if Cyberpunk lands in Crouch after a slide),
                 // jumps, and slight steering until the player genuinely stops pushing the stick forward.
                 let pushed = if analog_movement {
@@ -1666,7 +1696,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let dash_pulse;
     {
         let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
-        let allow_dash = CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
+        let allow_dash = !teleport && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
             let now = tick();
             if full_up {

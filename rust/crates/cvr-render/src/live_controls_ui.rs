@@ -11,6 +11,7 @@ use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering::*};
 
 use cvr_crt::{cpp_clamp, format, Arg};
+use cvr_settings::live_controls::movement_speed_mode;
 use cvr_settings::live_controls_ui_state::LiveControlsUiState;
 use cvr_settings::haptic_route;
 use cvr_settings::wheel_range::{bike_bar_lock_degrees, bike_body_lean_share, wheel_full_lock_degrees};
@@ -1025,7 +1026,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     };
     o.w(
         c"xr_movement_speed_mode=%d\nxr_left_stick_deadzone=%.3f\nxr_right_stick_deadzone=%.3f\nxr_max_input_threshold=%.3f\n",
-        &[Arg::I(b(st.xrMovementSpeedMode == 1)), Arg::F(left as f64), Arg::F(right as f64), Arg::F(full as f64)],
+        &[Arg::I(movement_speed_mode(st.xrMovementSpeedMode)), Arg::F(left as f64), Arg::F(right as f64), Arg::F(full as f64)],
     );
     o.i(
         c"xr_physical_body_rotation=%d\n",
@@ -1466,7 +1467,7 @@ pub unsafe extern "C" fn SetLiveControlsUiState(
     lc_set!(xrMovementSource, source);
     lc_set!(xrMovementControl, b(source != 0));
     lc_set!(xrPhysicalBodyRotation, b(st.xrPhysicalBodyRotation != 0));
-    lc_set!(xrMovementSpeedMode, b(st.xrMovementSpeedMode == 1));
+    lc_set!(xrMovementSpeedMode, movement_speed_mode(st.xrMovementSpeedMode));
     lc_set!(xrSprintMode, b(st.xrSprintMode == 1));
     // SAFETY: as above.
     let (left, right, full) = unsafe {

@@ -124,6 +124,7 @@ mod fight_test;
 mod reload_probe;
 mod reload_reach;
 mod dev_cmd;
+mod teleport;
 mod dev_devices;
 pub(crate) mod quickboot;
 pub(crate) mod arm_b;
@@ -660,6 +661,7 @@ fn update_frame() -> bool {
         physical_crouch::tick(dt);
         swimming::tick();
         ladder::tick(dt);
+        teleport::tick();
         driving::tick(dt);
         vehicle_hands::tick(dt);
         arm_b::tick(dt);
@@ -697,6 +699,7 @@ fn update_frame() -> bool {
 /// `Handle<gameItemData>` / `Handle<gameItemObject>` / `InventoryDataManagerV2` is ever dropped
 /// after `gameStatsSystem` has cleared (which NULL-derefs at `Cyberpunk2077.exe+0x196725`).
 pub(in crate::mechanics) fn detach_session_handles() {
+    teleport::reset();
     crate::anim_lookup::clear_frame_player();
     crate::anim_lookup::clear_animation_system_cache();
     coop_props::forget();

@@ -377,6 +377,8 @@ pub mod cpp_services;
 pub mod overlay_barrel;
 #[cfg(feature = "rust-build")]
 pub mod overlay_debug_view;
+#[cfg(any(feature = "rust-build", test))]
+pub mod teleport_marker;
 #[cfg(feature = "rust-build")]
 pub mod overlay_crosshair;
 #[cfg(feature = "rust-build")]

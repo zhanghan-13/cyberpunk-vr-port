@@ -30,6 +30,8 @@ pub mod prediction;
 pub mod reacquire;
 pub mod roomscale;
 pub mod swim;
+pub mod teleport;
+pub mod teleport_ground;
 pub mod tracked_yaw;
 pub mod tracking;
 pub mod vr_overlay;

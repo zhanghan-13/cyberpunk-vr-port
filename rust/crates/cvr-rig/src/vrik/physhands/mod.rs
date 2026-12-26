@@ -39,6 +39,12 @@ pub mod shapes;
 pub mod stats;
 pub mod step;
 
+// A short comfort step can be below the normal one-metre discontinuity threshold.
+static COMFORT_STEP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub fn note_teleport() {
+    COMFORT_STEP.store(true, core::sync::atomic::Ordering::Release);
+}
+
 static IN_MOVING_ELEVATOR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// Published from `vrik::push_locomotion`: disables PhysHands inside moving/active elevator cabs so vertical cab
 /// motion never pulls hands out of sync with the player's body (Item #18).
