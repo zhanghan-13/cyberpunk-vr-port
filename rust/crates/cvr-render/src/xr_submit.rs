@@ -38,7 +38,6 @@ struct Eye {
 }
 
 struct Submit {
-    screen: crate::comfort_screen::Screen,
     eyes: Vec<Eye>,
     rtv_heap: Option<ID3D12DescriptorHeap>,
     allocators: [Option<ID3D12CommandAllocator>; cvr_gpu::SUBMIT_RING],
@@ -65,7 +64,6 @@ static SUBMIT: LazyLock<Mutex<Submit>> = LazyLock::new(|| {
     let mut last_submission: LastSubmission = unsafe { core::mem::zeroed() };
     last_submission.quad.ty = xr::StructureType::COMPOSITION_LAYER_QUAD;
     Mutex::new(Submit {
-        screen: Default::default(),
         eyes: Vec::new(),
         rtv_heap: None,
         allocators: [const { None }; cvr_gpu::SUBMIT_RING],
@@ -533,9 +531,7 @@ pub extern "C" fn cvr_xr_submit_last_serial() -> u64 {
 /// The eye swapchains destroyed with the session (Shutdown).
 #[no_mangle]
 pub extern "C" fn cvr_xr_submit_destroy_swapchains() {
-    let mut s = submit();
-    s.screen = Default::default();
-    s.destroy_swapchains();
+    submit().destroy_swapchains();
 }
 /// The ring's event, fence, lists and allocators and the RTV heap released (Shutdown).
 #[no_mangle]
@@ -606,24 +602,16 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
     };
     let mut guard = submit();
     let s = &mut *guard;
-    let p = c.head_pose.position;
-    let q = c.head_pose.orientation;
-    let (screen, changed) = s.screen.begin(
-        cvr_body::comfort::screen_active(),
-        [cvr_body::comfort::screen_epoch(), c.tracking_origin, c.local_space],
-        c.menu_rect_active,
-        c.head_located.then_some(([p.x, p.y, p.z], [q.x, q.y, q.z, q.w])),
-        cvr_xr::presented::PRESENTED.present_count.load(Relaxed),
-    );
-    if changed {
-        // Never reproject a full-screen driving frame if the first quad is late.
+    if s.last_submission.valid && s.last_submission.menu_quad != c.menu_rect_active {
+        // If the first frame after closing a menu is late, never replay the
+        // menu quad over gameplay or reuse its eye images as a stereo pair.
         s.last_copy.valid = false;
         s.last_submission.valid = false;
     }
     // SAFETY (whole body): the submit's live resources and the caller's objects.
     unsafe {
         if c.should_render && c.mono_ready && c.view_count > 0 && c.view_count as usize == s.eyes.len() {
-            if cycle_picture(c, s, screen) {
+            if cycle_picture(c, s) {
                 return true;
             }
         } else if diagnostics() && c.mono_enabled {
@@ -697,7 +685,7 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
 ///
 /// # Safety
 /// As cvr_xr_cycle_submit.
-unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate::comfort_screen::Anchor>) -> bool {
+unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
     // SAFETY (whole body): as the caller promises.
     unsafe {
         let view_count = c.view_count;
@@ -1046,12 +1034,12 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate:
             }
             // A presenter can select a different (older) endpoint. The
             // second-eye freshness we observed applies only to this input.
-            let fresh_main = serial > s.last_submitted_serial
-                && !dark && !c.menu_rect_active && !(fg_selected && picked.synthetic);
-            let fresh_capture = fresh_main && serial == input_serial
-                && crate::comfort_screen::complete_source(
-                    stereo_submit && view_count >= 2, !vrcam_eye.is_null(), second_reused,
-                );
+            // Mono may intentionally share MAIN. A missing or recycled
+            // second eye in stereo must never acknowledge a teleport.
+            let needs_pair = stereo_submit && view_count >= 2;
+            let fresh_capture = serial == input_serial && serial > s.last_submitted_serial
+                && !dark && !c.menu_rect_active && !(fg_selected && picked.synthetic)
+                && (!needs_pair || (!vrcam_eye.is_null() && !second_reused));
             let end = CycleEndIn {
                 release_ok: false,
                 depth_ok: false,
@@ -1134,15 +1122,9 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate:
                 },
                 depth: c.depth,
             };
-            let accepted = crate::xr_cycle_end::cycle_copies(&mut copies, screen, fresh_capture);
+            let accepted = crate::xr_cycle_end::cycle_copies(&mut copies, fresh_capture);
             read_fence = copies.end.captured_read_fence;
             if accepted {
-                let hidden = copies.end.curtain_shut || copies.end.menu_blink > 0.0;
-                if fresh_main && !fresh_capture && !hidden {
-                    s.screen.record_real(serial, false);
-                } else {
-                    s.screen.submitted(serial, !fresh_capture || hidden);
-                }
                 return true;
             }
         }

@@ -2916,29 +2916,32 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             b"Fixed\0Analog\0Comfort teleport\0\0",
         );
         ui::tooltip(
-            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. Story scenes stay in VR. Vehicles use a fixed screen.",
+            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. All gameplay stays in VR, including vehicles.",
         );
         if st.xrMovementSpeedMode == 2 {
-            use cvr_settings::live_controls::{SCREEN_WIDTH_CM, SWIM_ON_SCREEN};
+            use cvr_body::comfort_skip::{self, Segment};
+            use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD};
             use std::sync::atomic::Ordering::Relaxed;
-            let mut width = SCREEN_WIDTH_CM.load(Relaxed);
-            if ui::slider_int_fmt(c"Fixed screen width", &mut width, 140, 320, c"%d cm") {
-                SCREEN_WIDTH_CM.store(width.clamp(140, 320), Relaxed);
+            let mut shortcut = SKIP_HOLD.load(Relaxed);
+            if ui::checkbox(c"Hold Menu to skip", &mut shortcut) {
+                SKIP_HOLD.store(shortcut, Relaxed);
                 changed = true;
             }
-            let mut swim_screen = SWIM_ON_SCREEN.load(Relaxed);
-            if ui::checkbox(c"Swim on fixed screen", &mut swim_screen) {
-                SWIM_ON_SCREEN.store(swim_screen, Relaxed);
+            ui::tooltip(c"Hold the controller Menu button for 0.6 s. Tap to pause. Skip only when available. No automatic skip.");
+            let mut warn = MOTION_WARNINGS.load(Relaxed);
+            if ui::checkbox(c"Warn about continuous motion", &mut warn) {
+                MOTION_WARNINGS.store(warn, Relaxed);
                 changed = true;
             }
-            let mut always = cvr_body::comfort::ALWAYS_SCREEN.load(Relaxed);
-            if ui::checkbox(c"Always use fixed screen (session)", &mut always) {
-                cvr_body::comfort::ALWAYS_SCREEN.store(always, Relaxed);
+            let token = comfort_skip::current();
+            let segment = Segment::from_token(token);
+            ui::begin_disabled(segment == Segment::None);
+            let label = if segment == Segment::Travel { c"Fast travel near my map pin" } else { c"Skip current section" };
+            if ui::button(label) {
+                comfort_skip::request(token);
             }
-            ui::tooltip(c"Keep native controls for missions requiring continuous movement. Turn this off to resume teleporting.");
-            if ui::button(c"Recenter fixed screen") {
-                cvr_body::comfort::recenter_screen();
-            }
+            ui::end_disabled();
+            ui::tooltip(c"On foot, set a custom pin. Request twice within 8 s to travel to a nearby unlocked station. Leave the vehicle first.");
         }
         ui::begin_disabled(st.xrMovementSpeedMode == 2);
         let mut move_source = st.xrMovementSource;

@@ -1,6 +1,6 @@
-//! Comfort routing is decided by the game thread. Input, rig and XR read
+//! Comfort routing is decided by the game thread. Input and rig read
 //! the same route. No game handles or locks cross these boundaries.
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicU8, Ordering::*};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -10,17 +10,18 @@ pub enum Route {
     Foot,
     Surface,
     Diving,
-    Screen,
+    /// Native controls own an interaction such as a vehicle. Never changes rendering.
+    Native,
     Ladder,
-    /// Hold the last screen while the player settles, without re-enabling walking.
+    /// Wait for the player to settle without enabling walking.
     Settling,
     /// The game owns the player's actions, but the headset keeps stereo projection.
     Scripted,
 }
 
 impl Route {
-    pub fn screen(self) -> bool {
-        matches!(self, Self::Screen | Self::Ladder | Self::Settling)
+    pub fn native_controls(self) -> bool {
+        matches!(self, Self::Native | Self::Ladder)
     }
     pub fn water(self) -> bool {
         matches!(self, Self::Surface | Self::Diving)
@@ -31,7 +32,7 @@ impl Route {
     /// Only extend the port's native turn policy for playable quest tiers in teleport mode.
     /// Both the input producer and the yaw consumer must agree on this.
     pub fn blocks_snap(self, tier: i32) -> bool {
-        self.screen() || self == Self::Scripted || tier >= 4 || (tier == 3 && !self.can_aim())
+        matches!(self, Self::Ladder | Self::Scripted) || tier >= 4 || (tier == 3 && !self.can_aim())
     }
 }
 
@@ -44,7 +45,7 @@ pub fn cinematic(tier: i32) -> bool {
 #[derive(Default, Clone, Copy)]
 pub struct Motion {
     pub enabled: bool,
-    pub forced: bool,
+    pub native_only: bool,
     pub vehicle: bool,
     pub scene: bool,
     pub elevator: bool,
@@ -74,14 +75,14 @@ impl Motion {
         if !self.enabled {
             return Off;
         }
-        if self.forced || self.vehicle {
-            return Screen;
+        if self.native_only || self.vehicle {
+            return Native;
         }
         if self.scene || self.loco == 9 {
             return Scripted;
         }
         if self.elevator || self.traversal {
-            return Screen;
+            return Native;
         }
         if self.ladder || matches!(self.detailed, 10..=12) {
             return Ladder;
@@ -91,12 +92,15 @@ impl Motion {
             return match (self.water_known, self.water) {
                 (true, 1) => Surface,
                 (true, 2) => Diving,
-                _ => Screen,
+                _ => Native,
             };
         }
         // Scripted steps can arrive before a tier change. Freeze gestures,
         // never switch projection on the strength of a position delta alone.
-        if self.pushed || matches!(self.loco, 2..=13) || matches!(self.detailed, 4..=31) {
+        if self.pushed {
+            return Settling;
+        }
+        if matches!(self.loco, 2..=13) || matches!(self.detailed, 4..=31) {
             return Scripted;
         }
         Foot
@@ -116,7 +120,11 @@ impl Router {
         } else if !next.can_aim() {
             self.resume_after = now + 280;
         } else if now < self.resume_after {
-            next = if self.last.screen() { Route::Settling } else { Route::Scripted };
+            next = if self.last == Route::Scripted {
+                Route::Scripted
+            } else {
+                Route::Settling
+            };
         } else if self.last.water() && self.last != next {
             // Do not carry a dive or a held stick onto land.
             self.resume_after = now + 280;
@@ -128,16 +136,12 @@ impl Router {
 }
 
 static ROUTE: AtomicU8 = AtomicU8::new(0);
-static EPOCH: AtomicU64 = AtomicU64::new(0);
-static WIDTH_CM: AtomicU32 = AtomicU32::new(220);
-pub static ALWAYS_SCREEN: AtomicBool = AtomicBool::new(false);
-
 pub fn route() -> Route {
     match ROUTE.load(Acquire) {
         1 => Route::Foot,
         2 => Route::Surface,
         3 => Route::Diving,
-        4 => Route::Screen,
+        4 => Route::Native,
         5 => Route::Ladder,
         6 => Route::Settling,
         7 => Route::Scripted,
@@ -150,27 +154,8 @@ pub fn set_route(next: Route) {
     if previous != next {
         crate::teleport::publish(None);
         crate::teleport::blink().cancel();
-        if !previous.screen() && next.screen() {
-            recenter_screen();
-        }
         ROUTE.store(next as u8, Release);
     }
-}
-
-pub fn screen_epoch() -> u64 {
-    EPOCH.load(Acquire)
-}
-pub fn recenter_screen() {
-    EPOCH.fetch_add(1, AcqRel);
-}
-pub fn screen_active() -> bool {
-    route().screen()
-}
-pub fn screen_width_m() -> f32 {
-    WIDTH_CM.load(Relaxed) as f32 * 0.01
-}
-pub fn set_screen_width(cm: u32) {
-    WIDTH_CM.store(cm.clamp(140, 320), Relaxed);
 }
 
 /// One deliberate push while on a ladder keeps the game's own climb action
@@ -211,7 +196,7 @@ mod tests {
         assert!(!forced_motion(600, at, [3., 0., 0.], head, head));
     }
     #[test]
-    fn fixed_screen_releases_after_a_stable_exit() {
+    fn native_controls_release_after_a_stable_exit() {
         let foot = Motion {
             enabled: true,
             ..Motion::default()
@@ -219,11 +204,11 @@ mod tests {
         let mut r = Router::default();
         for m in [
             Motion { vehicle: true, ..foot },
-            Motion { forced: true, ..foot },
+            Motion { native_only: true, ..foot },
             Motion { elevator: true, ..foot },
             Motion { traversal: true, ..foot },
         ] {
-            assert_eq!(r.update(100, m), Route::Screen);
+            assert_eq!(r.update(100, m), Route::Native);
             assert_eq!(r.update(360, foot), Route::Settling);
             assert_eq!(r.update(380, foot), Route::Foot);
             assert_eq!(r.update(390, Motion::default()), Route::Off);
@@ -263,18 +248,27 @@ mod tests {
                 ..foot
             },
             Motion { loco: 9, ..foot },
-            Motion { pushed: true, ..foot },
             Motion { detailed: 14, ..foot },
         ] {
             let route = r.update(100, m);
-            assert!(!route.screen() && !route.can_aim() && route.blocks_snap(2));
+            assert_eq!(route, Route::Scripted);
+            assert!(!route.can_aim() && route.blocks_snap(2));
         }
         assert_eq!(r.update(379, foot), Route::Scripted);
         assert_eq!(r.update(380, foot), Route::Foot);
         let scene = Motion { scene: true, ..foot };
-        assert_eq!(r.update(410, Motion { vehicle: true, ..scene }), Route::Screen);
+        assert_eq!(r.update(410, Motion { vehicle: true, ..scene }), Route::Native);
         assert_eq!(r.update(420, scene), Route::Scripted);
-        assert_eq!(r.update(430, Motion { forced: true, ..scene }), Route::Screen);
+        assert_eq!(
+            r.update(
+                430,
+                Motion {
+                    native_only: true,
+                    ..scene
+                }
+            ),
+            Route::Native
+        );
         assert_eq!(r.update(440, Motion::default()), Route::Off);
     }
 
@@ -290,7 +284,7 @@ mod tests {
         };
         assert_eq!(r.update(0, m), Route::Surface);
         m.water = 0;
-        assert_eq!(r.update(50, m), Route::Screen);
+        assert_eq!(r.update(50, m), Route::Native);
         m.water = 2;
         assert_eq!(r.update(350, m), Route::Diving);
         assert_eq!(
@@ -300,7 +294,7 @@ mod tests {
                 ..m
             }
             .route(),
-            Route::Screen
+            Route::Native
         );
         assert_eq!(
             r.update(
@@ -312,7 +306,7 @@ mod tests {
             ),
             Route::Settling
         );
-        assert_eq!(Motion { water_known: false, ..m }.route(), Route::Screen);
+        assert_eq!(Motion { water_known: false, ..m }.route(), Route::Native);
         assert_eq!(Motion { scene: true, ..m }.route(), Route::Scripted);
     }
 
@@ -327,9 +321,10 @@ mod tests {
         };
         assert_eq!(r.update(2, m), Route::Ladder);
         m.ladder = false;
-        assert_eq!(r.update(22, m), Route::Scripted);
+        assert_eq!(r.update(22, m), Route::Settling);
+        assert!(!Route::Settling.blocks_snap(1));
         m.pushed = false;
-        assert_eq!(r.update(301, m), Route::Scripted);
+        assert_eq!(r.update(301, m), Route::Settling);
         assert_eq!(r.update(302, m), Route::Foot);
         assert_eq!(Motion { loco: 4, ..m }.route(), Route::Scripted);
     }

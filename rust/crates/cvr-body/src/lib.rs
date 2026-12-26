@@ -16,6 +16,7 @@ pub mod recoil_spring;
 pub mod bend;
 pub mod cmath;
 pub mod comfort;
+pub mod comfort_skip;
 pub mod crouch;
 pub mod follow_zone;
 pub mod head_led;

@@ -481,8 +481,6 @@ pub mod vr_style;
 pub mod vr_widgets;
 #[cfg(feature = "rust-build")]
 pub mod imgui_overlay;
-#[cfg(any(feature = "rust-build", test))]
-mod comfort_screen;
 #[cfg(feature = "rust-build")]
 pub mod xr_cycle_end;
 #[cfg(feature = "rust-build")]

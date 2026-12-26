@@ -284,8 +284,8 @@ unsafe fn subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool {
 }
 
 // Separate from the C++-shared block so both layouts keep their offsets.
-pub static SCREEN_WIDTH_CM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(220);
-pub static SWIM_ON_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SKIP_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static MOTION_WARNINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
 /// must be selected explicitly, so out-of-range values fall back to fixed.
@@ -1090,12 +1090,12 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrMovementSource = intValue;
                 break 'line;
             }
-            if try_parse_int_key(line, c"xr_teleport_screen_cm", &mut intValue) {
-                SCREEN_WIDTH_CM.store(intValue.clamp(140, 320), std::sync::atomic::Ordering::Relaxed);
+            if try_parse_int_key(line, c"xr_comfort_skip_hold", &mut intValue) {
+                SKIP_HOLD.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
                 break 'line;
             }
-            if try_parse_int_key(line, c"xr_teleport_swim_screen", &mut intValue) {
-                SWIM_ON_SCREEN.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
+            if try_parse_int_key(line, c"xr_comfort_motion_warnings", &mut intValue) {
+                MOTION_WARNINGS.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
                 break 'line;
             }
             if try_parse_int_key(line, c"xr_movement_speed_mode", &mut intValue) {
@@ -1403,20 +1403,19 @@ mod migration_tests {
     }
 
     #[test]
-    fn comfort_screen_settings_parse_and_clamp_without_changing_mode() {
+    fn skip_shortcut_and_notices_have_independent_settings() {
         use std::sync::atomic::Ordering::Relaxed;
         let mut v = zeroed_values();
-        for (line, width, swim) in [
-            (c"xr_teleport_screen_cm=50", 140, false),
-            (c"xr_teleport_swim_screen=1", 140, true),
-            (c"xr_teleport_screen_cm = 450", 320, true),
-            (c"xr_teleport_swim_screen=0", 320, false),
-            (c"xr_teleport_screen_cm=220", 220, false),
+        for (line, key, notices) in [
+            (c"xr_comfort_skip_hold=0", false, true),
+            (c"xr_comfort_motion_warnings=0", false, false),
+            (c"xr_comfort_skip_hold=1", true, false),
+            (c"xr_comfort_motion_warnings=1", true, true),
         ] {
             // SAFETY: a static C string and the same null subsystem as the ini tests.
             unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
-            assert_eq!(SCREEN_WIDTH_CM.load(Relaxed), width);
-            assert_eq!(SWIM_ON_SCREEN.load(Relaxed), swim);
+            assert_eq!(SKIP_HOLD.load(Relaxed), key);
+            assert_eq!(MOTION_WARNINGS.load(Relaxed), notices);
             assert_eq!(v.xrMovementSpeedMode, 0);
         }
     }

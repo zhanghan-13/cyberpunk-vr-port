@@ -11,7 +11,7 @@ fn tutorial_drops_a_held_turn_and_restores_thirty_degree_steps() {
     let mut armed = 0;
     let mut turn = |now, tier, axis| {
         let route = router.update(now, Motion { enabled: true, scene: cinematic(tier), ..Motion::default() });
-        assert!(!route.screen());
+        assert!(matches!(route, Route::Foot | Route::Scripted));
         let cmd = route_controller_turn(axis, axis, !route.blocks_snap(tier), &mut armed, 30., 0.8, 0.5);
         if route == Route::Foot {
             assert_eq!(cmd.axis, 0.);

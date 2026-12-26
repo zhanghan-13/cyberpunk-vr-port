@@ -389,6 +389,7 @@ pub fn resolve_cyberware_chord(
 
 /// The deferred L3 (sprint) and the scanner's click: the raw left click's owners (cvr_input::scanner).
 struct ClickOwners {
+    skip_key: cvr_body::comfort_skip::MenuKey,
     deferred: cvr_input::scanner::DeferredLeftStickClick,
     scanner: cvr_input::scanner::ScannerClick,
     scanner_tick: u64,
@@ -639,6 +640,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let captured = cvr_vrui_captures_input() || cvr_vrmenu_captures_buttons();
         let mut owners = CLICKS.lock().unwrap_or_else(|p| p.into_inner());
         let owners = owners.get_or_insert_with(|| ClickOwners {
+            skip_key: Default::default(),
             deferred: Default::default(),
             scanner: Default::default(),
             scanner_tick: 0,
@@ -864,8 +866,16 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 if menu_button && !MENU_LOGGED.swap(true, Ordering::Relaxed) {
                     log!("OpenXRManager[PSVR2]: Create SystemButton active (tap=Start, hold=Back).\n");
                 }
-            } else if menu_button {
-                ctrl.buttons |= XB_START; // the other headsets unchanged
+            } else {
+                use cvr_body::comfort_skip::{self, Action};
+                let live = f.sync_ok && focused && !menu && !captured
+                    && cvr_settings::lc!(xrMovementSpeedMode) == cvr_body::teleport::MODE
+                    && cvr_settings::live_controls::SKIP_HOLD.load(Ordering::Relaxed);
+                match owners.skip_key.update(tick, menu_button, comfort_skip::current(), live) {
+                    Action::Pause => ctrl.buttons |= XB_START,
+                    Action::Skip(token) => comfort_skip::request(token),
+                    Action::Nothing => {}
+                }
             }
         }
         // The pulls sampled under the input lock, from the published state (with the gameplay actions or without).

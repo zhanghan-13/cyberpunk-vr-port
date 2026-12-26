@@ -811,7 +811,6 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
         let mut written_tracking_yaw = 0.0f32;
         let mut written_tracking_yaw_valid = false;
 
-        let screen = cvr_body::comfort::screen_active();
         let bd_push_owns = cvr_bd_push_owns_composition();
         let veh_state_enter = cvr_cpp_pose_vehicle_state();
         // Once: the heading and the comfort filter agree for the whole frame, even if the workspot ends mid-frame.
@@ -883,7 +882,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 }
                 let mut driven_surveillance = false;
                 let mut surveillance_pitch = 0.0f32;
-                if takeover_heading && have_lens_owner && !screen {
+                if takeover_heading && have_lens_owner {
                     let q = lens_owner_before.rotation;
                     let owner_yaw = atan2(-2.0 * (q[0] * q[1] - q[2] * q[3]), 1.0 - 2.0 * (q[0] * q[0] + q[2] * q[2]));
                     let mut view_yaw = 0.0f32;
@@ -1097,14 +1096,8 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         // `g_devCamAimPitch` already carries +1x HMD pitch from the motor, so compose the HMD-free
                         // manual `surveillance_pitch` (1:1 vertical tracking matching horizontal yaw, Item #16).
                         // Non-driven cameras (e.g. AV helicopter turrets) keep `g_devCamAimPitch`.
-                        let hmd_game = cvr_camera::frames::camera_head_rotation(p.ori, screen);
-                        let seat = (screen && g_isInVehicle && native_main_base && g_engineCamQuatValid != 0)
-                            .then(|| core::ptr::read_volatile(&raw const g_engineCamQuat)).filter(plausible_q);
-                        let mut r = if let Some(native) = seat {
-                            // The untouched native seat camera includes steering and camera pitch,
-                            // independent of the head's orientation at the instant of boarding.
-                            native
-                        } else if CyberpunkVR_DeviceCamOrient != 0 && cvr_cpp_device_cam_active() && g_devCamAimValid.load(Ordering::Acquire) != 0 {
+                        let hmd_game = [p.ori[0], -p.ori[2], p.ori[1], p.ori[3]];
+                        let mut r = if CyberpunkVR_DeviceCamOrient != 0 && cvr_cpp_device_cam_active() && g_devCamAimValid.load(Ordering::Acquire) != 0 {
                             let device_yaw = if takeover_heading { device_heading.yaw } else { g_devCamAimYaw };
                             let device_pitch = if driven_surveillance {
                                 surveillance_pitch
@@ -1116,7 +1109,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                             let eff_hmd = if driven_surveillance {
                                 super::surveillance_body::scaled_hmd_quat(lens, lens_owner, p.origin_serial, hmd_game).unwrap_or(hmd_game)
                             } else {
-                                super::surveillance_body::scale_direct_takeover_hmd(lens, p.origin_serial, hmd_game, screen)
+                                super::surveillance_body::scale_direct_takeover_hmd(lens, p.origin_serial, hmd_game)
                             };
                             compose_device_cam_quat(device_yaw, device_pitch, eff_hmd)
                         } else {
@@ -1185,7 +1178,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 if let Some(scene_yaw) = forward_yaw_of_quat(&base) {
                     hold_resume_view(Some((current_player, bp.origin_serial, scene_yaw)));
                 }
-                let mut o = mul_quat(base, cvr_camera::frames::camera_head_rotation(bp.ori, screen));
+                let mut o = mul_quat(base, [bp.ori[0], -bp.ori[2], bp.ori[1], bp.ori[3]]);
                 normalize_quat(&mut o);
                 if plausible_q(&o) {
                     hq = o;
@@ -1330,7 +1323,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
             // stale/zero and can poison MOUNT to metres/km, causing a violent teleport on exit with head turned right).
             let bd_on_scene = (cam_kind == 1 || cam_kind == 2) && bd_active && g_bdScenePoseValid.load(Ordering::Acquire) != 0;
             let veh_state_mount = cvr_cpp_pose_vehicle_state();
-            let body_mount_applies = !screen && cam_kind == 1
+            let body_mount_applies = cam_kind == 1
                 && !g_isInVehicle
                 && veh_state_mount != 4
                 && veh_state_mount != 7
@@ -1431,11 +1424,6 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                     }
                     diag!(CyberpunkVR_DebugDeltaRebuilt += 1);
                 }
-                // Keep submitting matched pose labels for the capture ring, but
-                // let only the game position the camera inside the flat picture.
-                if screen {
-                    d = [0; 3];
-                }
                 if bd_exit_w < 1.0 {
                     for v in d.iter_mut() {
                         *v = (*v as f32 * bd_exit_w) as i32;
@@ -1446,7 +1434,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 }
                 // Full-body tracking: the camera at V's eyes, an absolute height over the entity.
                 let mut eye_z = 0.0f32;
-                if !screen && cvr_cpp_fbt_camera_eye_height(&mut eye_z) {
+                if cvr_cpp_fbt_camera_eye_height(&mut eye_z) {
                     p[2] = ((CyberpunkVR_PlayerEntityPos[2] + eye_z) * 131072.0) as i32;
                 }
                 dirty = true;
@@ -1459,7 +1447,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
             // Eye separation, symmetric about the head: MAIN the left eye, VRCAM the right.
             let centre_before_ipd = p;
             // The eye brought to the sight, on both eyes and only where the head translation is ours.
-            if !screen && ok && (want_main_here || want_vrcam_here) {
+            if ok && (want_main_here || want_vrcam_here) {
                 let a = CyberpunkVR_SightApproach;
                 if a[0] != 0.0 || a[1] != 0.0 || a[2] != 0.0 {
                     for i in 0..3 {
@@ -1468,7 +1456,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                     dirty = true;
                 }
             }
-            if !screen && ok && CyberpunkVR_IpdInWorldPos != 0 && plausible_q(&quat) && !(cam_kind == 2 && bd_push_owns) && !((cam_kind == 2 || cam_kind == 3) && cvr_locate_owns_takeover()) {
+            if ok && CyberpunkVR_IpdInWorldPos != 0 && plausible_q(&quat) && !(cam_kind == 2 && bd_push_owns) && !((cam_kind == 2 || cam_kind == 3) && cvr_locate_owns_takeover()) {
                 let half = cvr_camera_desired_half_ipd();
                 if half != 0.0 {
                     let mut r = [0.0f32; 3];
@@ -1553,7 +1541,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
         }
 
         // The posA/posB pair (CyberpunkVR_IpdInPosAB, off by default): the half IPD along the camera's right.
-        let mut shift = if !screen && CyberpunkVR_IpdInPosAB != 0 { cvr_camera_desired_half_ipd() } else { 0.0 };
+        let mut shift = if CyberpunkVR_IpdInPosAB != 0 { cvr_camera_desired_half_ipd() } else { 0.0 };
         if shift != 0.0 && plausible_q(&quat) && plausible_span(&pos_a, &pos_b) {
             let mut right = [0.0f32; 3];
             cvr_camera_right_vector_from_quaternion(quat.as_ptr(), right.as_mut_ptr());

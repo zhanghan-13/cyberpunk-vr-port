@@ -10,7 +10,6 @@ use cvr_render::cpp_services as live;
 use cvr_render::teleport_marker::set_teleport_marker;
 use cvr_rig::vrik::{body_heading, climb_traversal, nightcoop, physhands, swimming_input};
 use red4ext_abi::handle::Handle;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{LazyLock, Mutex};
 
 type Point = [f32; 3];
@@ -23,6 +22,7 @@ struct Preview {
 }
 #[derive(Default)]
 struct State {
+    skip: super::comfort_skip::State,
     gesture: Gesture,
     player: usize,
     preview: Option<Preview>,
@@ -37,6 +37,7 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 pub(super) fn reset() {
+    cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
     comfort::set_route(Route::Off);
     teleport::publish(None);
     *STATE.lock().unwrap_or_else(|p| p.into_inner()) = State::default();
@@ -51,13 +52,15 @@ fn position(player: &Handle) -> Option<Point> {
 
 fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     if player.is_null() || live::cvr_cpp_lobby_world_shown() {
+        cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
+        state.skip = Default::default();
         return Route::Off;
     }
     let (loco, detailed, _) = super::vrik::locomotion_snapshot();
     let water = cvr_rig::vrik::swimming_input::comfort_state();
     let wet = water != 0 || swimming_input::cvr_swimming_active();
     let p = position(player);
-    let water_known = if wet && !cvr_settings::live_controls::SWIM_ON_SCREEN.load(Relaxed) {
+    let water_known = if wet {
         if !state.water_check.is_some_and(|(at, _)| now < at + 250) {
             state.water_check = Some((now, p.is_some_and(|p| super::teleport_water::supported(player, p))));
         }
@@ -80,7 +83,7 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     let tier = live::cvr_cpp_pose_scene_tier();
     let motion = Motion {
         enabled: true,
-        forced: comfort::ALWAYS_SCREEN.load(Relaxed) || nightcoop::loaded(),
+        native_only: nightcoop::loaded(),
         pushed,
         vehicle: crate::player_camera_state::cvr_mounted_vehicle_identity() != 0 || live::cvr_cpp_pose_vehicle_state() > 0,
         scene: comfort::cinematic(tier)
@@ -98,6 +101,7 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
         water_known,
     };
     let next = state.router.update(now, motion);
+    state.skip.update(player, motion, next, tier, now);
     if next != comfort::route() {
         cvr_host::log!(
             "[comfort] route={next:?} tier={tier} scene={} vehicle={} loco={loco}/{detailed} water={water} pushed={pushed}\n",
@@ -280,7 +284,7 @@ pub(super) fn status() -> String {
         "stick": input.stick, "mode": cvr_settings::lc!(xrMovementSpeedMode),
         "position": at, "target": requested, "preview": preview, "accepted": accepted,
         "eligibleForward": facing,
-        "screen": comfort::screen_active(), "scene": live::cvr_cpp_pose_scene_tier(),
+        "scene": live::cvr_cpp_pose_scene_tier(),
         "vehicle": live::cvr_cpp_pose_vehicle_state(), "water": swimming_input::comfort_state(),
         "motion": super::vrik::locomotion_snapshot(),
     });
@@ -292,7 +296,9 @@ pub(super) fn tick() {
     let mut slot = STATE.lock().unwrap_or_else(|p| p.into_inner());
     if !enabled {
         if slot.player != 0 || comfort::route() != Route::Off {
+            let mut skip = std::mem::take(&mut slot.skip);
             drop(slot);
+            skip.stop();
             reset();
         }
         return;
@@ -302,6 +308,7 @@ pub(super) fn tick() {
     let player = belt::player();
     let id = player.instance as usize;
     if id != state.player {
+        cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
         state = State {
             player: id,
             ..State::default()
@@ -310,8 +317,6 @@ pub(super) fn tick() {
         blink().cancel();
     }
     let now = teleport::now_ms();
-    let width = cvr_settings::live_controls::SCREEN_WIDTH_CM.load(Relaxed);
-    comfort::set_screen_width(width as u32);
     let next = route(&mut state, &player, now);
     comfort::set_route(next);
     let input = teleport::read_input();

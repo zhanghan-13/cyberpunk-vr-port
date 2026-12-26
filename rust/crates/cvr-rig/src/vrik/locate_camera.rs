@@ -648,7 +648,6 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             }
         }
 
-        let screen = cvr_body::comfort::screen_active();
         let mut camera_q = bd_entry_quat;
         let mut skip_hmd_orientation = false;
         // Menu stability: a full-screen menu is not driven by the head (the lobby's world is looked around in).
@@ -730,8 +729,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             let game_yaw = atan2(-body_fwd_x, body_fwd_y);
             let mut controls = InputControls::default();
             super::live_reads::input_controls(&mut controls);
-            let locked = cvr_camera::frames::lock_game_pitch(controls.disable_mouse_y != 0, screen);
-            let game_pitch = if locked { 0.0 } else { core::ptr::read_volatile(&raw const g_gamePitchRadians) };
+            let game_pitch = if controls.disable_mouse_y != 0 { 0.0 } else { core::ptr::read_volatile(&raw const g_gamePitchRadians) };
             let cy = cos(game_yaw * 0.5);
             let sy = sin(game_yaw * 0.5);
             let pc = cos(game_pitch * 0.5);
@@ -787,9 +785,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             core::ptr::write_volatile(&raw mut g_headingPitchC, pc);
             core::ptr::write_volatile(&raw mut g_headingValid, if skip_hmd_orientation { 0 } else { 1 });
             CyberpunkVR_DebugTidLocateCam = GetCurrentThreadId();
-            // Keep the tracked pose for hands, XR labels and room tracking.
-            // A stationary screen must not also pan when the viewer looks away.
-            let xr_game = cvr_camera::frames::camera_head_rotation(xr_pose.ori, screen);
+            let xr_game = [xr_pose.ori[0], -xr_pose.ori[2], xr_pose.ori[1], xr_pose.ori[3]];
             // Camera = tracking reference * full HMD orientation; yaw * pitch * HMD.
             // SEATED, THE TURN PATCHCAMERA LEAVES OUT OF THE SEAT'S BASE STAYS OUT OF THIS ONE TOO: it is the hands' view
             // frame (the view packet) -- without it a player who turned round in the room before getting in had the
@@ -852,7 +848,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             } else {
                 scene_comfort_stop();
             }
-            let mut tmp = if screen && g_isInVehicle && !cvr_cpp_device_cam_active() && plausible_q(&base_q) { base_q } else { mul_quat(head, xr_game) };
+            let mut tmp = mul_quat(head, xr_game);
             normalize_quat(&mut tmp);
             camera_q = tmp;
             let shared_scene = CyberpunkVR_CamWriteInPatch != 0
@@ -874,8 +870,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                     && pose_id == camera_pose_sequence
                     && written_head.origin_serial == xr_pose.origin_serial
                 {
-                    let applied = cvr_camera::frames::applied_head_xr(written_head.ori, screen);
-                    if let Some(yaw) = composition_base_yaw(&written, &applied) {
+                    if let Some(yaw) = composition_base_yaw(&written, &written_head.ori) {
                         camera_q = written;
                         body_fwd_x = -sin(yaw);
                         body_fwd_y = cos(yaw);
@@ -906,7 +901,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 && !bd_now
                 && serialized_is_lens
                 && CyberpunkVR_DeviceCamOrient != 0
-                && (screen || !super::surveillance_body::is_driven_lens(lens_comp))
+                && !super::surveillance_body::is_driven_lens(lens_comp)
                 && plausible_q(&bd_entry_quat);
             // AND WHAT GOES IN IS WHAT THE WRITE SITE COMPOSED: one sample, one label, both eyes.
             let mut bd_written = [0.0f32; 4];
@@ -918,7 +913,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 let fallback_yaw = if g_devCamAimValid.load(Ordering::Acquire) != 0 { g_devCamAimYaw } else { 0.0 };
                 let (drone_yaw, drone_pitch) = super::patch_camera::device_cam_angles_from_quat(&bd_entry_quat, fallback_yaw);
                 direct_takeover_yaw = Some(drone_yaw);
-                let eff_hmd = super::surveillance_body::scale_direct_takeover_hmd(lens_comp, xr_pose.origin_serial, xr_game, screen);
+                let eff_hmd = super::surveillance_body::scale_direct_takeover_hmd(lens_comp, xr_pose.origin_serial, xr_game);
                 camera_q = super::patch_camera::compose_device_cam_quat(drone_yaw, drone_pitch, eff_hmd);
                 g_headQuatComposed = camera_q;
                 core::ptr::write_volatile(&raw mut g_headQuatValid, if skip_hmd_orientation { 0 } else { 1 });
@@ -1073,7 +1068,6 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 anchor.tracking_yaw,
                 anchor.model_yaw,
             );
-            let delta = if screen { av(0.0, 0.0, 0.0) } else { delta };
             let delta_fp = [(delta.x * 131072.0) as i32, (delta.y * 131072.0) as i32, (delta.z * 131072.0) as i32];
             // THE DELTA IS NO LONGER ADDED HERE (CyberpunkVR_HeadTranslationInPatch).
             if CyberpunkVR_HeadTranslationInPatch == 0 {
@@ -1132,7 +1126,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             let mut right = [0.0f32; 3];
             cvr_camera_right_vector_from_quaternion(camera_q.as_ptr(), right.as_mut_ptr());
             if cvr_camera_plausible_unit_vector3(right.as_ptr()) {
-                let half_ipd = if screen { 0.0 } else { cvr_camera_desired_half_ipd() };
+                let half_ipd = cvr_camera_desired_half_ipd();
                 let eye_sign = if render_eye2 == 0 { -1.0f32 } else { 1.0 };
                 let ipd_shift = half_ipd * eye_sign;
                 for i in 0..3 {

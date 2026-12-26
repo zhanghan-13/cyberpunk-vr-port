@@ -260,9 +260,7 @@ fn pump(s: &mut State, dt: f64) -> R<()> {
         }
         // SAFETY: plain engine-state query exported by cvr-render/cpp_services.rs.
         let dev_cam = unsafe { cvr_cpp_device_cam_active() };
-        // Cache the preference only. Sample the current screen mode on every camera tick.
-        let locked = cvr_camera::frames::lock_game_pitch(s.mouse_disable, cvr_body::comfort::screen_active());
-        let (max, min) = if locked && !dev_cam { (0.0f32, 0.0f32) } else { (80.0, -80.0) };
+        let (max, min) = if s.mouse_disable && !dev_cam { (0.0f32, 0.0f32) } else { (80.0, -80.0) };
         // SAFETY: the live camera, held.
         let class = unsafe { red4ext_abi::rtti::object_class(cam.instance) }.map_or(0, |c| c as *const red4ext_abi::rtti::Class as usize);
         match s.pitch_props {

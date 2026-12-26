@@ -1,22 +1,17 @@
-# Fixed-screen OpenXR test
+# Immersive gameplay and skip requests
 
-Run from the repository root in a non-elevated x64 MSVC developer shell with
-Python 3.10+, the project's Rust toolchain, a D3D12 GPU, the
-[OpenXR SDK](https://github.com/KhronosGroup/OpenXR-SDK) and the extracted
-[OpenXR Simulator 1.7.1](https://github.com/elliotttate/OpenXR-Simulator/releases/tag/v1.7.1).
-Use an x64 static OpenXR loader built with the dynamic CRT (`DYNAMIC_LOADER=OFF`, `/MD`).
+From the repository root in the project's Windows x64 Rust/MSVC build environment, run
 
 ```powershell
-python -B tools/comfort_tests/run.py --sdk <sdk-root> --loader <openxr_loader.lib> --runtime <openxr_simulator.json>
+python -B tools/comfort_tests/run.py
 ```
 
-`--sdk` points to the directory containing `include/openxr`. Omit `--loader`
-if the library is in `<sdk-root>/lib`. Only the test process uses the simulator.
-Its preview may appear briefly. No runtime registration, game, save or headset is needed.
+Use `--wiring-only` for the rendering boundary and localization checks without Rust.
+The tests exercise movement, camera handoffs, marker geometry, menu key timing,
+ride prompt filtering, settings and fast travel confirmation. They do not launch
+Cyberpunk, change the OpenXR runtime or simulate successful quest progression.
 
-The test builds the actual `comfort_screen.rs` and submits D3D12 colour targets.
-It checks the two original eye colours, one shared blue screen at a constant
-LOCAL pose, apparent screen movement during a 32 cm sidestep and 0.24 radian
-turn, and the return to stereo. Six simulator captures, their measured results
-and binary hashes go under `build/local/xrscreen/`. The test covers the
-screen and compositor. In-game routing, controls and physical comfort still need playtesting.
+In a live session verify that a short Menu press pauses, a long press is a single
+request, and loss of focus or an intervening choice cancels the request. Check
+that unsupported actions warn once and preserve the VR view. Confirm travel
+only after reviewing the station. Changing the waypoint should cancel it.

@@ -28,8 +28,7 @@ pub unsafe extern "C" fn OnPitchHookCallback(pitch_state: usize, original_pitch:
     // SAFETY: a C++ service filling a local.
     unsafe { super::live_reads::input_controls(&mut controls) };
     // Item #13: keep native pitch during taken-over cameras/turrets so AV helicopter turret elevation works!
-    let locked = cvr_camera::frames::lock_game_pitch(controls.disable_mouse_y != 0, cvr_body::comfort::screen_active());
-    let desired = if locked && !unsafe { cvr_cpp_device_cam_active() } { 0.0 } else { original_pitch };
+    let desired = if controls.disable_mouse_y != 0 && !unsafe { cvr_cpp_device_cam_active() } { 0.0 } else { original_pitch };
     let min_pitch = read::<f32>(pitch_state.wrapping_add(0x14)).unwrap_or(0.0);
     let max_pitch = read::<f32>(pitch_state.wrapping_add(0x18)).unwrap_or(0.0);
     // (std::max)(min, (std::min)(max, desired))

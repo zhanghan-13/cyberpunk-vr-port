@@ -454,11 +454,7 @@ pub unsafe extern "C" fn CvrSurveillanceInputAfter(component: usize, delta: *mut
             s.capture(0, core::ptr::null_mut(), false);
             p.set(s)
         });
-        // A flat view uses the game's own lens and motor. Injecting the viewer's
-        // head here would turn the physical barrel away from the displayed aim.
-        if CyberpunkVR_SurveillanceBodyFollow == 0 || CyberpunkVR_DeviceCamOrient == 0
-            || !cvr_cpp_device_cam_active() || cvr_body::comfort::screen_active()
-        {
+        if CyberpunkVR_SurveillanceBodyFollow == 0 || CyberpunkVR_DeviceCamOrient == 0 || !cvr_cpp_device_cam_active() {
             clear();
             return;
         }
@@ -640,7 +636,7 @@ pub(super) fn scaled_hmd_quat(lens: usize, owner: usize, origin: u64, hmd_game: 
 
 /// Incremental zoom-scaled HMD quaternion for non-driven zoomed device takeovers (e.g. Recon Drone / turrets).
 /// Passes `hmd_game` through unchanged at 1x zoom; scales `(yaw, pitch)` deltas by `1/zoom` while zoomed.
-pub(super) fn scale_direct_takeover_hmd(lens: usize, origin: u64, hmd_game: [f32; 4], screen: bool) -> [f32; 4] {
+pub(super) fn scale_direct_takeover_hmd(lens: usize, origin: u64, hmd_game: [f32; 4]) -> [f32; 4] {
     #[derive(Clone, Copy)]
     struct DirectScaler {
         lens: usize,
@@ -662,19 +658,13 @@ pub(super) fn scale_direct_takeover_hmd(lens: usize, origin: u64, hmd_game: [f32
         scaled_pitch: 0.0,
         active: false,
     });
-    let mut d = DIRECT.lock().unwrap_or_else(|p| p.into_inner());
-    // Invalidate the zoom accumulator on entry so the first returning headset
-    // sample seeds a fresh orientation, even for a rapid on/off toggle.
-    if screen {
-        d.stamp = 0;
-        return hmd_game;
-    }
     let sens = current_zoom_sensitivity();
     let now = now_ms();
+    let mut d = DIRECT.lock().unwrap_or_else(|p| p.into_inner());
     let Some((cur_yaw, cur_pitch, cur_roll)) = game_quat_ypr(hmd_game, d.last_yaw) else {
         return hmd_game;
     };
-    let reset = d.stamp == 0 || d.lens != lens || d.origin != origin || now < d.stamp || now - d.stamp > 500;
+    let reset = d.lens != lens || d.origin != origin || now < d.stamp || now - d.stamp > 500;
     if reset {
         d.lens = lens;
         d.origin = origin;

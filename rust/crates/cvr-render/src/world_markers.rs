@@ -2186,7 +2186,6 @@ fn ads_zoom() -> f32 {
 }
 /// The second eye's marker parallax, in canvas NDC per inverse metre.
 fn eye_scale(width: f32, height: f32) -> f32 {
-    if cvr_body::comfort::screen_active() { return 0.0; }
     let z = ads_zoom();
     // SAFETY: exports and functions of the C++ half.
     let main_right =
@@ -2214,7 +2213,6 @@ fn eye_scale(width: f32, height: f32) -> f32 {
 }
 /// The engine's stereo: each eye half the IPD off the head centre the markers were placed from.
 fn engine_eye_parallax(eye: i32, window: &crate::asym_projection::ViewWindow) -> f32 {
-    if cvr_body::comfort::screen_active() { return 0.0; }
     let z = ads_zoom();
     // SAFETY: a function of the C++ half.
     let half = unsafe { CyberpunkVRPort_HalfIpd() };

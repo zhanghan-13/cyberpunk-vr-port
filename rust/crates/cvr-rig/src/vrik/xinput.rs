@@ -729,6 +729,11 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
     }
     // the face buttons as the game means them, before a VR capture masks them (the VR menu's own holds read them)
+    let jump = vr.buttons & 0x1000 != 0;
+    m.teleport_jump_held &= jump;
+    if m.teleport_jump_held {
+        vr.buttons &= !0x1000;
+    }
     MENU_FACE_BUTTONS.store(u64::from(GetTickCount()) << 32 | u64::from(vr.buttons), Ordering::Relaxed);
     if cvr_cpp_reach_use_held() {
         vr.buttons |= 0x4000;
@@ -897,10 +902,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && !map_sticks && !cvr_cpp_ladder_active()
         && !native_owns_turn(mounted, vehicle_state, false)
         && !cvr_cpp_lobby_world_shown() && !cvr_cpp_device_cam_active();
-    let scripted = player_stick && !route.screen()
+    let scripted = player_stick && !route.native_controls() && !settling
         && (route == cvr_body::comfort::Route::Scripted || cvr_body::comfort::cinematic(tier)
             || g_VRLocomotionState == 9 || bd_active);
-    let teleport = player_stick && !scripted && (!route.screen() || settling);
+    let teleport = player_stick && !scripted && !route.native_controls();
     // A narrative camera can take the vanilla UI early return below. Keep
     // dialogue and skip buttons, but never pass a held aim through as walking.
     let hold_look = scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0;
@@ -1385,11 +1390,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     }
 
     let interface = menu_capture || ui_popup_open || device_screen || scanner_active;
-    let jump = vr.buttons & 0x1000 != 0;
     // A consumed jump belongs to teleport until the physical button comes up.
     // A click to cancel, or entering a screen while holding A, must not turn
     // that same press into the game's jump, swim ascent or menu confirmation.
-    m.teleport_jump_held = jump && (m.teleport_jump_held || (teleport && !interface));
+    m.teleport_jump_held |= jump && teleport && !interface;
     if m.teleport_jump_held {
         st.pad.buttons &= !0x1000;
         vr.buttons &= !0x1000;
@@ -1742,12 +1746,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let stick_y = if analog_movement { vr.right_thumb_y } else { ry };
     let full_down = at_full_travel(stick_y, analog_movement, full, true);
     let full_up = at_full_travel(stick_y, analog_movement, full, false);
-    // In the manual flat mode an ordinary on-foot player still needs the
-    // end-stop crouch/dash bindings. A partial push controls pitch.
-    let screen_look = route.screen() && !settling &&
-        (mounted || in_water || cvr_cpp_ladder_active() || cvr_cpp_pose_scene_tier() >= 2 ||
-         cvr_cpp_device_cam_active() || in_braindance || g_VRLocomotionState == 9);
-    let crouch_allowed = !scripted && !screen_look && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
+    let crouch_allowed = !scripted && !auto_ladder && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
     let want_crouch = full_down && crouch_allowed;
     if want_crouch {
         ry = 0.0;
@@ -1764,7 +1763,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let dash_pulse;
     {
         let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
-        let allow_dash = !teleport && !scripted && !auto_ladder && (!screen_look || vehicle_dodge_ok)
+        let allow_dash = !teleport && !scripted && !auto_ladder
             && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam
             && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
@@ -1785,10 +1784,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             dash_pulse = false;
         }
     }
-    if full_up && !screen_look && !device_screen && !device_cam {
+    if full_up && !device_screen && !device_cam {
         ry = 0.0;
     }
-    if lc.disable_mouse_y != 0 && !route.screen() && !device_screen && !device_cam {
+    if lc.disable_mouse_y != 0 && !device_screen && !device_cam {
         ry = 0.0;
     }
     // Snap turn: not in a device camera, not in a cutscene/workspot/braindance, not in a scene the port's own yaw

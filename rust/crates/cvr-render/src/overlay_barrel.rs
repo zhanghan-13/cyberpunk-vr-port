@@ -124,7 +124,7 @@ pub extern "C" fn cvr_overlay_left_barrel_dot() {
     }
     let rgt = camera_right(bf.cam_quat);
     // SAFETY: a plain call.
-    let half = if cvr_body::comfort::screen_active() { 0.0 } else { half_ipd(unsafe { CyberpunkVRPort_HalfIpd() }, slot(HALF_IPD_SLOT)) };
+    let half = half_ipd(unsafe { CyberpunkVRPort_HalfIpd() }, slot(HALF_IPD_SLOT));
     // SAFETY: C++ globals (dllexport live controls).
     let (distance, eye_sign, off_x2, main_is_right) =
         unsafe {

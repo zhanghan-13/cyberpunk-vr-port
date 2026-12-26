@@ -316,7 +316,7 @@ fn listen(panel: &Handle, names: &[&str], on: bool) {
     }
 }
 /// VRPortEditorSay: a line through UI_Notifications.OnscreenMessage, the game's own notification.
-fn say(text: &str) {
+pub(super) fn say(text: &str) {
     let shown = (|| -> Result<(), String> {
         let defs = super::boards::defs()?;
         let def = super::boards::definition(&defs, "UI_Notifications")?.clone();
