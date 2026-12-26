@@ -5,8 +5,8 @@
 > Single-player, PC 2.51 and port 0.3.2. In the F10 overlay choose **Controls → Movement & Comfort
 > → Movement mode → Comfort teleport**. Aim with the move stick, release on green, click to cancel.
 > Hold Jump for a vault or push the turn stick up for a 1.5 m sidestep in the selected direction.
-> In water use the turn stick for depth. Driving, ladders and scripted movement switch to a fixed
-> screen. The game still moves on the screen. Snap turn is configured separately.
+> In water use the turn stick for depth. Dialogue, tutorials and story cameras stay in VR.
+> Driving and ladders use a fixed screen. Snap turn is configured separately.
 > See the [headset-free test](tools/comfort_tests/README.md) for what the simulator verifies.
 
 A full 6DoF **VR mod for Cyberpunk 2077**. Both eyes are rendered by the engine itself, the headset is tracked

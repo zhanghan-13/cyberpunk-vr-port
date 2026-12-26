@@ -3,7 +3,7 @@
 use openxr_sys::{self as xr, Handle as _};
 
 /// A mono source intentionally feeds both eyes. In stereo a missing or
-/// recycled second eye must never advance recovery or confirm a blink.
+/// recycled second eye cannot count as a complete pair or confirm a blink.
 pub(crate) fn complete_source(stereo: bool, second: bool, reused: bool) -> bool {
     !stereo || (second && !reused)
 }
@@ -60,13 +60,19 @@ impl Anchor {
 }
 
 #[derive(Default)]
+struct Drain {
+    last: u64,
+    complete: u8,
+    main: u8,
+}
+
+#[derive(Default)]
 pub(crate) struct Screen {
     // mode generation, tracking origin, LOCAL handle
     key: Option<[u64; 3]>,
     anchor: Option<Anchor>,
     visible: bool,
-    // Last real Present seen, number of distinct post-exit submissions.
-    draining: Option<(u64, u8)>,
+    draining: Option<Drain>,
 }
 
 impl Screen {
@@ -81,15 +87,19 @@ impl Screen {
         present_count: u64,
     ) -> (Option<Anchor>, bool) {
         let leaving = self.key.is_some() && !requested;
+        let start = Drain { last: present_count, ..Drain::default() };
         if requested {
             self.draining = None;
         } else if leaving && menu {
             // A UI frame in the capture ring cannot count towards recovery.
-            self.draining = Some((present_count, 0));
+            self.draining = Some(start);
         } else if leaving {
-            self.draining.get_or_insert((present_count, 0));
+            self.draining.get_or_insert(start);
         }
-        let active = requested || (leaving && self.draining.is_some_and(|(_, n)| n < 3));
+        // Normally wait for three complete frames. If the second eye stays
+        // unavailable, eight fresh MAIN frames outlast the five capture slots
+        // and three-frame eye reuse window. A frozen game never times out.
+        let active = requested || (leaving && self.draining.as_ref().is_some_and(|d| d.complete < 3 && d.main < 8));
         let visible = active && !menu;
         // The final frames stay at the old anchor even if the viewer turned
         // away just before getting out. A runtime space reset still relatches.
@@ -123,10 +133,19 @@ impl Screen {
     /// have flushed the capture ring. Compare the Present serial from
     /// cvr-xr/present.rs, independent of timestamps, clock resets and framegen.
     pub fn submitted(&mut self, serial: u64, skip: bool) {
-        if let Some((last, count)) = &mut self.draining {
-            if self.visible && !skip && serial > *last {
-                *last = serial;
-                *count += 1;
+        if !skip {
+            self.record_real(serial, true);
+        }
+    }
+
+    /// For a fresh game frame shown on the quad. Only affects screen exit,
+    /// independent of the two-eye checks that authorize a teleport.
+    pub fn record_real(&mut self, serial: u64, complete: bool) {
+        if let Some(d) = &mut self.draining {
+            if self.visible && serial > d.last {
+                d.last = serial;
+                d.main += 1;
+                d.complete += u8::from(complete);
             }
         }
     }
@@ -138,21 +157,58 @@ mod tests {
     const HEAD: ([f32; 3], [f32; 4]) = ([0.0, 1.6, 0.0], [0.0, 0.0, 0.0, 1.0]);
 
     #[test]
-    fn incomplete_stereo_does_not_drain_but_intentional_mono_can_exit() {
+    fn intentional_mono_uses_normal_three_frame_exit() {
         let mut s = Screen::default();
         let begin = |s: &mut Screen, on| s.begin(on, [1; 3], false, Some(HEAD), 10);
         begin(&mut s, true);
         begin(&mut s, false);
-        for serial in 11..20 {
-            s.submitted(serial, !complete_source(true, serial % 2 == 0, true));
-            assert!(begin(&mut s, false).0.is_some());
-        }
         assert!(!complete_source(true, false, false));
+        assert!(!complete_source(true, true, true));
         assert!(complete_source(true, true, false));
         for serial in 20..23 {
             s.submitted(serial, !complete_source(false, false, false));
         }
         assert_eq!(begin(&mut s, false), (None, true));
+    }
+
+    #[test]
+    fn missing_or_recycled_eye_can_exit_only_with_distinct_new_main_frames() {
+        let mut s = Screen::default();
+        s.begin(true, [1; 3], false, Some(HEAD), 8);
+        s.begin(false, [1; 3], false, Some(HEAD), 10);
+        for serial in 11..18 {
+            let has_eye = serial % 2 == 0;
+            let complete = complete_source(true, has_eye, has_eye);
+            s.record_real(serial, complete);
+            assert!(s.begin(false, [1; 3], false, Some(HEAD), serial).0.is_some());
+        }
+        // Neither elapsed time, old MAIN frames nor generated frames qualify.
+        for _ in 0..100 {
+            s.record_real(10, false);
+            s.record_real(17, false);
+            s.submitted(18, true);
+            assert!(s.begin(false, [1; 3], false, Some(HEAD), 18).0.is_some());
+        }
+        s.record_real(18, false);
+        assert_eq!(s.begin(false, [1; 3], false, Some(HEAD), 18), (None, true));
+    }
+
+    #[test]
+    fn opening_a_menu_discards_partial_main_only_recovery() {
+        let mut s = Screen::default();
+        s.begin(true, [1; 3], false, Some(HEAD), 8);
+        s.begin(false, [1; 3], false, Some(HEAD), 10);
+        for serial in 11..18 {
+            s.record_real(serial, false);
+        }
+        s.begin(false, [1; 3], true, Some(HEAD), 18);
+        s.begin(false, [1; 3], false, Some(HEAD), 19);
+        for serial in 19..26 {
+            s.record_real(serial, false);
+            assert!(s.begin(false, [1; 3], false, Some(HEAD), serial).0.is_some());
+        }
+        s.record_real(26, false);
+        assert_eq!(s.begin(false, [1; 3], false, Some(HEAD), 26), (None, true));
     }
 
     #[test]

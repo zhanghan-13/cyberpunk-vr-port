@@ -1046,9 +1046,9 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate:
             }
             // A presenter can select a different (older) endpoint. The
             // second-eye freshness we observed applies only to this input.
-            let fresh_capture = serial == input_serial
-                && serial > s.last_submitted_serial
-                && !dark && !c.menu_rect_active && !(fg_selected && picked.synthetic)
+            let fresh_main = serial > s.last_submitted_serial
+                && !dark && !c.menu_rect_active && !(fg_selected && picked.synthetic);
+            let fresh_capture = fresh_main && serial == input_serial
                 && crate::comfort_screen::complete_source(
                     stereo_submit && view_count >= 2, !vrcam_eye.is_null(), second_reused,
                 );
@@ -1137,7 +1137,12 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate:
             let accepted = crate::xr_cycle_end::cycle_copies(&mut copies, screen, fresh_capture);
             read_fence = copies.end.captured_read_fence;
             if accepted {
-                s.screen.submitted(serial, !fresh_capture || copies.end.curtain_shut || copies.end.menu_blink > 0.0);
+                let hidden = copies.end.curtain_shut || copies.end.menu_blink > 0.0;
+                if fresh_main && !fresh_capture && !hidden {
+                    s.screen.record_real(serial, false);
+                } else {
+                    s.screen.submitted(serial, !fresh_capture || hidden);
+                }
                 return true;
             }
         }

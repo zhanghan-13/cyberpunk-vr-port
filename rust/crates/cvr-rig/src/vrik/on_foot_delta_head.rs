@@ -48,7 +48,7 @@ pub unsafe extern "C" fn OnOnFootDeltaHeadCallback(delta_head: *mut f32) {
     if native_owns_turn(g_isInVehicle, cvr_cpp_pose_vehicle_state(), cvr_cpp_ladder_active())
         || g_VRLocomotionState == 9
         || g_bdActive.load(Ordering::Relaxed) != 0
-        || g_sceneTier.load(Ordering::Relaxed) >= 3
+        || cvr_body::comfort::route().blocks_snap(g_sceneTier.load(Ordering::Relaxed))
     {
         cvr_cpp_take_pending_snap_yaw();
         // Native vehicle/ladder/cutscene/workspot heading must not inherit a pending on-foot snap or stale follower offset.

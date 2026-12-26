@@ -2916,7 +2916,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             b"Fixed\0Analog\0Comfort teleport\0\0",
         );
         ui::tooltip(
-            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. Vehicles and scripted motion use a fixed screen.",
+            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. Story scenes stay in VR. Vehicles use a fixed screen.",
         );
         if st.xrMovementSpeedMode == 2 {
             use cvr_settings::live_controls::{SCREEN_WIDTH_CM, SWIM_ON_SCREEN};

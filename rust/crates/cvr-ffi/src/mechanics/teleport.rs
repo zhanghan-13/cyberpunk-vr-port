@@ -77,27 +77,35 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
             .zip(movement)
             .is_some_and(|((at, a, h), (_, b, k))| comfort::forced_motion(now.saturating_sub(at), a, b, h, k));
     state.last_position = movement;
+    let tier = live::cvr_cpp_pose_scene_tier();
     let motion = Motion {
         enabled: true,
         forced: comfort::ALWAYS_SCREEN.load(Relaxed) || nightcoop::loaded(),
         pushed,
         vehicle: crate::player_camera_state::cvr_mounted_vehicle_identity() != 0 || live::cvr_cpp_pose_vehicle_state() > 0,
-        scene: live::cvr_cpp_pose_scene_tier() >= 2
+        scene: comfort::cinematic(tier)
             || live::cvr_cpp_braindance_active()
             || live::cvr_cpp_in_braindance()
             || live::cvr_cpp_device_cam_active()
-            || super::vr_perks::finisher_action_active()
-            || super::vrik::body_carrying_state() != 0,
+            || super::vr_perks::finisher_action_active(),
         elevator: physhands::in_moving_elevator(),
         ladder: live::cvr_cpp_ladder_active(),
-        traversal: cvr_rig::vrik::roomscale_move::blade_traversal_active(),
+        traversal: cvr_rig::vrik::roomscale_move::blade_traversal_active() || super::vrik::body_carrying_state() != 0,
         loco,
         detailed,
         water,
         in_water: wet,
         water_known,
     };
-    state.router.update(now, motion)
+    let next = state.router.update(now, motion);
+    if next != comfort::route() {
+        cvr_host::log!(
+            "[comfort] route={next:?} tier={tier} scene={} vehicle={} loco={loco}/{detailed} water={water} pushed={pushed}\n",
+            motion.scene,
+            motion.vehicle
+        );
+    }
+    next
 }
 
 fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
@@ -118,7 +126,19 @@ fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
     }
     let field = |name| boards::cached_field("PlayerStateMachine", name).ok();
     let int = |name| boards::get::<i32>(&bb, "GetInt", field(name)?).ok();
-    if int("Vehicle")? != 0 || int("SceneTier")? >= 2 || int("Takedown")? != 0 || boards::in_menu_cached(player).ok()? != Some(false) {
+    // Staged and limited gameplay can still be player-driven. Recheck actual
+    // camera/animation ownership both when previewing and under the blink.
+    let tier = int("SceneTier")?;
+    if !(0..=3).contains(&tier)
+        || live::cvr_cpp_braindance_active()
+        || live::cvr_cpp_in_braindance()
+        || live::cvr_cpp_device_cam_active()
+        || int("Vehicle")? != 0
+        || int("Takedown")? != 0
+        || int("IsInWorkspot")? != 0
+        || super::blade::psm_bool(player, "IsInLoreAnimationScene")
+        || boards::in_menu_cached(player).ok()? != Some(false)
+    {
         return None;
     }
     if let Kind::Swim { dive, .. } = kind {
@@ -295,7 +315,7 @@ pub(super) fn tick() {
     let next = route(&mut state, &player, now);
     comfort::set_route(next);
     let input = teleport::read_input();
-    if next == Route::Off || next.screen() || input.stick.is_none() || !tracking_live() {
+    if !next.can_aim() || input.stick.is_none() || !tracking_live() {
         state.gesture = Gesture::default();
         state.preview = None;
         set_teleport_marker(None);

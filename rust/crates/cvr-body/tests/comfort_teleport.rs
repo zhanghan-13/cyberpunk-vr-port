@@ -3,6 +3,32 @@
 use cvr_body::teleport::{self, Action, Blink, Gesture};
 use cvr_body::teleport_ground::landing;
 
+#[test]
+fn tutorial_drops_a_held_turn_and_restores_thirty_degree_steps() {
+    use cvr_body::comfort::{cinematic, Motion, Route, Router};
+    use cvr_body::policy::route_controller_turn;
+    let mut router = Router::default();
+    let mut armed = 0;
+    let mut turn = |now, tier, axis| {
+        let route = router.update(now, Motion { enabled: true, scene: cinematic(tier), ..Motion::default() });
+        assert!(!route.screen());
+        let cmd = route_controller_turn(axis, axis, !route.blocks_snap(tier), &mut armed, 30., 0.8, 0.5);
+        if route == Route::Foot {
+            assert_eq!(cmd.axis, 0.);
+        }
+        cmd.snap_degrees
+    };
+    assert_eq!(turn(0, 1, 0.), 0.);
+    assert_eq!(turn(10, 5, 1.), 0.);
+    assert_eq!(turn(20, 4, 1.), 0.);
+    assert_eq!(turn(300, 3, 1.), 0.);
+    assert_eq!(turn(310, 3, 0.), 0.);
+    assert_eq!(turn(320, 3, 1.), -30.);
+    assert_eq!(turn(330, 2, 1.), 0.);
+    assert_eq!(turn(340, 2, 0.), 0.);
+    assert_eq!(turn(350, 2, -1.), 30.);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scenario {
     Walk,

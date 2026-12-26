@@ -892,12 +892,27 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let route = cvr_body::comfort::route();
     let comfort = lc.movement_speed_mode == cvr_body::teleport::MODE;
     let settling = route == cvr_body::comfort::Route::Settling;
-    let teleport = comfort && (!route.screen() || settling)
-        && gameplay_screen && !in_braindance && !bd_active
+    let tier = cvr_cpp_pose_scene_tier();
+    let player_stick = comfort && gameplay_screen && !in_braindance
         && !map_sticks && !cvr_cpp_ladder_active()
         && !native_owns_turn(mounted, vehicle_state, false)
-        && !cvr_cpp_lobby_world_shown() && !cvr_cpp_device_cam_active()
-        && g_VRLocomotionState != 9 && cvr_cpp_pose_scene_tier() < 3;
+        && !cvr_cpp_lobby_world_shown() && !cvr_cpp_device_cam_active();
+    let scripted = player_stick && !route.screen()
+        && (route == cvr_body::comfort::Route::Scripted || cvr_body::comfort::cinematic(tier)
+            || g_VRLocomotionState == 9 || bd_active);
+    let teleport = player_stick && !scripted && (!route.screen() || settling);
+    // A narrative camera can take the vanilla UI early return below. Keep
+    // dialogue and skip buttons, but never pass a held aim through as walking.
+    let hold_look = scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0;
+    if scripted && !menu_capture && !ui_popup_open && !device_screen {
+        vr.left_thumb_x = 0.;
+        vr.left_thumb_y = 0.;
+        st.pad.thumb_lx = 0;
+        st.pad.thumb_ly = 0;
+        m.click_sprint = false;
+        m.detent_ms = 0.;
+        cvr_cpp_take_pending_snap_yaw();
+    }
     if !teleport {
         m.teleport_combo = Default::default();
         cvr_body::teleport::publish(None);
@@ -934,6 +949,15 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
 
     // THE VANILLA PAD, WHILE A MENU OR A BRAINDANCE IS UP.
     if keypad_input || (CyberpunkVR_InputDefaultInUi != 0 && (menu_mode != 0 || in_braindance || bd_active)) {
+        if comfort {
+            cvr_cpp_take_pending_snap_yaw();
+            route_controller_turn(vr.right_thumb_x, 0., false, &mut m.snap_armed_dir,
+                lc.snap_turn_angle_deg, CyberpunkVR_SnapTurnStickFire, CyberpunkVR_SnapTurnStickRearm);
+            if hold_look {
+                vr.right_thumb_x = 0.;
+                st.pad.thumb_rx = 0;
+            }
+        }
         m.close_trigger_route();
         m.scanner_latch = false;
         st.pad.buttons |= vr.buttons;
@@ -1723,7 +1747,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let screen_look = route.screen() && !settling &&
         (mounted || in_water || cvr_cpp_ladder_active() || cvr_cpp_pose_scene_tier() >= 2 ||
          cvr_cpp_device_cam_active() || in_braindance || g_VRLocomotionState == 9);
-    let crouch_allowed = !screen_look && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
+    let crouch_allowed = !scripted && !screen_look && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
     let want_crouch = full_down && crouch_allowed;
     if want_crouch {
         ry = 0.0;
@@ -1740,7 +1764,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let dash_pulse;
     {
         let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
-        let allow_dash = !teleport && !auto_ladder && (!screen_look || vehicle_dodge_ok)
+        let allow_dash = !teleport && !scripted && !auto_ladder && (!screen_look || vehicle_dodge_ok)
             && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam
             && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
@@ -1770,10 +1794,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // Snap turn: not in a device camera, not in a cutscene/workspot/braindance, not in a scene the port's own yaw
     // turns, and not where the native heading owns it (prevents stick nudges during cutscenes from firing a delayed
     // snap turn on exit).
-    let in_cutscene_or_workspot =
-        g_VRLocomotionState == 9 || g_bdActive.load(Ordering::Relaxed) != 0 || g_sceneTier.load(Ordering::Relaxed) >= 3;
+    let in_cutscene_or_workspot = scripted || g_VRLocomotionState == 9 || g_bdActive.load(Ordering::Relaxed) != 0
+        || route.blocks_snap(g_sceneTier.load(Ordering::Relaxed));
     let snap_enabled = lc.snap_turn != 0
-        && !route.screen()
         && !device_cam
         && !in_cutscene_or_workspot
         && !cvr_cpp_scene_stick_yaw_armed()
@@ -1792,7 +1815,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     } else if turn.snap_degrees != 0.0 {
         cvr_cpp_set_pending_snap_yaw(turn.snap_degrees.to_bits() as i32);
     }
-    rx = turn.axis;
+    rx = if hold_look { 0. } else { turn.axis };
+    if hold_look {
+        st.pad.thumb_rx = 0;
+    }
     if rx.abs() > (st.pad.thumb_rx as f32 / 32767.0).abs() {
         st.pad.thumb_rx = float_to_short(rx);
     }
