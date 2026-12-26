@@ -495,6 +495,9 @@ pub extern "C" fn cvr_input_weapon_trigger_enabled() -> bool {
 
 #[derive(Default)]
 struct Merge {
+    ladder_assist: cvr_body::comfort::LadderAssist,
+    teleport_combo: cvr_body::teleport::Combo,
+    teleport_jump_held: bool,
     snap_armed_dir: i32,
     sense: SenseSystemButton,
     packet_prev: Gamepad,
@@ -644,6 +647,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let st = &mut *state;
     let mut vr = VrController::default();
     if lc.xinput_hook == 0 || !super::xr_calls::controller_state(&mut vr) {
+        m.teleport_combo = Default::default();
+        m.ladder_assist = Default::default();
         cvr_body::teleport::publish(None);
         m.close_trigger_route();
         cvr_cpp_xr_set_shared_slot(K_RIGHT_SECONDARY_BTN, 0.0);
@@ -747,6 +752,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         st.pad.buttons &= !0x4000;
     }
     if cvr_cpp_vrui_captures_input() {
+        m.teleport_combo = Default::default();
+        m.ladder_assist = Default::default();
         cvr_body::teleport::publish(None);
         m.close_trigger_route();
         m.scanner_latch = false;
@@ -876,16 +883,29 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
 
     // MENU-ONLY: the grips stand in for the shoulders, a squeeze that starts inside the menu.
     let in_braindance = cvr_cpp_in_braindance();
+    // Device screens need the right stick for list navigation and A to confirm.
+    // Cancel here, before either can be interpreted as a movement gesture.
+    let sh_dev = cvr_cpp_shot_shared();
+    let device_screen = !sh_dev.is_null() && core::ptr::read_volatile((sh_dev as *const u32).add(K_DEVICE_SCREEN_OPEN)) != 0;
     // Take only the movement stick, after the handedness swap and before the
     // fixed-speed tiers. In a vehicle (including car combat) it is also a pedal.
-    let teleport = lc.movement_speed_mode == cvr_body::teleport::MODE
+    let route = cvr_body::comfort::route();
+    let comfort = lc.movement_speed_mode == cvr_body::teleport::MODE;
+    let settling = route == cvr_body::comfort::Route::Settling;
+    let teleport = comfort && (!route.screen() || settling)
         && gameplay_screen && !in_braindance && !bd_active
-        && !map_sticks && !in_water && !cvr_cpp_ladder_active()
+        && !map_sticks && !cvr_cpp_ladder_active()
         && !native_owns_turn(mounted, vehicle_state, false)
         && !cvr_cpp_lobby_world_shown() && !cvr_cpp_device_cam_active()
         && g_VRLocomotionState != 9 && cvr_cpp_pose_scene_tier() < 3;
     if !teleport {
+        m.teleport_combo = Default::default();
         cvr_body::teleport::publish(None);
+    }
+    let auto_ladder = comfort && route == cvr_body::comfort::Route::Ladder && cvr_cpp_ladder_active()
+        && gameplay_screen && !menu_capture && !ui_popup_open && !map_sticks && !in_braindance && !bd_active;
+    if !auto_ladder {
+        m.ladder_assist = Default::default();
     }
     let mut menu_open_for_grip_shoulders = (menu_mode != 0 || in_braindance) && !cvr_cpp_lobby_world_shown();
     if !menu_open_for_grip_shoulders && !cvr_cpp_lobby_world_shown() {
@@ -1340,18 +1360,43 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         cvr_cpp_xr_set_shared_slot(K_DUAL_WIELD_ACTIVE, v);
     }
 
-    if teleport {
+    let interface = menu_capture || ui_popup_open || device_screen || scanner_active;
+    let jump = vr.buttons & 0x1000 != 0;
+    // A consumed jump belongs to teleport until the physical button comes up.
+    // A click to cancel, or entering a screen while holding A, must not turn
+    // that same press into the game's jump, swim ascent or menu confirmation.
+    m.teleport_jump_held = jump && (m.teleport_jump_held || (teleport && !interface));
+    if m.teleport_jump_held {
+        st.pad.buttons &= !0x1000;
+        vr.buttons &= !0x1000;
+    }
+    if teleport || auto_ladder {
         let valid = if left_handed && trades_sticks(lc.left_handed_bindings) {
             physical.right_hand_valid
         } else {
             physical.left_hand_valid
         };
-        let cancel = menu_capture || ui_popup_open
-            || vr.buttons & (LEFT_THUMB | 0x8000) != 0 || !valid || scanner_active
+        let cancel = interface || cvr_input::modifier::LEFT_CLICK.load(Ordering::Relaxed)
+            || vr.buttons & (LEFT_THUMB | 0x8000) != 0 || !valid
             || !super::xr_calls::session_focused() || vr.psvr2_dpad_shift;
-        cvr_body::teleport::publish((!cancel).then_some([vr.left_thumb_x, vr.left_thumb_y]));
+        let axis = [vr.left_thumb_x, vr.left_thumb_y];
+        if teleport {
+            if cancel || settling || !cvr_body::teleport::actions_live() || in_water != route.water() {
+                m.teleport_combo = Default::default();
+                cvr_body::teleport::publish(None);
+            } else {
+                let controls = m.teleport_combo.sample(route, axis, vr.right_thumb_y, jump);
+                cvr_body::teleport::publish_controls(Some(controls));
+            }
+            if !interface {
+                if route.water() || vr.right_thumb_y > 0. {
+                    vr.right_thumb_y = 0.;
+                    st.pad.thumb_ry = 0;
+                }
+            }
+        }
         vr.left_thumb_x = 0.0;
-        vr.left_thumb_y = 0.0;
+        vr.left_thumb_y = m.ladder_assist.step(tick(), axis[1], auto_ladder && !cancel && cvr_body::teleport::actions_live());
         st.pad.thumb_lx = 0;
         st.pad.thumb_ly = 0;
         st.pad.buttons &= !LEFT_THUMB;
@@ -1498,7 +1543,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         let phys_crouch = super::xr_calls::physical_crouch_requested();
         let crouch_blocks = (CyberpunkVR_SprintFromCrouch == 0 && crouched) || phys_crouch;
         let full_forward = at_full_travel(ly_detent, analog_movement, full, false);
-        let detent = full_forward && !g_isInVehicle && !crouch_blocks;
+        let detent = full_forward && !g_isInVehicle && !crouch_blocks && !auto_ladder;
         if detent {
             m.detent_ms += dt_ms;
         } else {
@@ -1516,7 +1561,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             let clicks = core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_LeftStickClicks));
             let clicked = m.clicks_seen >= 0 && clicks != m.clicks_seen;
             m.clicks_seen = clicks;
-            if sprint_mode == 1 && !teleport {
+            if sprint_mode == 1 && !teleport && !auto_ladder {
                 // Keep click-sprint armed across dashes, slides (even if Cyberpunk lands in Crouch after a slide),
                 // jumps, and slight steering until the player genuinely stops pushing the stick forward.
                 let pushed = if analog_movement {
@@ -1608,12 +1653,6 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let mut ry = if analog_movement { analog_axis(vr.right_thumb_y, lc.right_stick_deadzone, full) } else { legacy_ry };
     // The snap turn reads the raw travel, not the deadzoned camera axis.
     let mut snap_stick_x = vr.right_thumb_x;
-    // A DEVICE SCREEN IS UP: the right stick's Y is the game's list navigation.
-    let mut device_screen = false;
-    let sh_dev = cvr_cpp_shot_shared();
-    if !sh_dev.is_null() && core::ptr::read_volatile((sh_dev as *const u32).add(K_DEVICE_SCREEN_OPEN)) != 0 {
-        device_screen = true;
-    }
     // THE SCANNER'S ZOOM (LT + Right Stick Y) AND QUICKHACK LIST NAV (Right Stick Y without LT).
     // Right Stick Y is otherwise idle in scanner (crouch/dash are disabled and pitch is off), keeping Left Stick 100% pure locomotion!
     {
@@ -1679,7 +1718,12 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let stick_y = if analog_movement { vr.right_thumb_y } else { ry };
     let full_down = at_full_travel(stick_y, analog_movement, full, true);
     let full_up = at_full_travel(stick_y, analog_movement, full, false);
-    let crouch_allowed = !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
+    // In the manual flat mode an ordinary on-foot player still needs the
+    // end-stop crouch/dash bindings. A partial push controls pitch.
+    let screen_look = route.screen() && !settling &&
+        (mounted || in_water || cvr_cpp_ladder_active() || cvr_cpp_pose_scene_tier() >= 2 ||
+         cvr_cpp_device_cam_active() || in_braindance || g_VRLocomotionState == 9);
+    let crouch_allowed = !screen_look && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
     let want_crouch = full_down && crouch_allowed;
     if want_crouch {
         ry = 0.0;
@@ -1696,7 +1740,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let dash_pulse;
     {
         let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
-        let allow_dash = !teleport && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
+        let allow_dash = !teleport && !auto_ladder && (!screen_look || vehicle_dodge_ok)
+            && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam
+            && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
             let now = tick();
             if full_up {
@@ -1715,10 +1761,10 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             dash_pulse = false;
         }
     }
-    if full_up && !device_screen && !device_cam {
+    if full_up && !screen_look && !device_screen && !device_cam {
         ry = 0.0;
     }
-    if lc.disable_mouse_y != 0 && !device_screen && !device_cam {
+    if lc.disable_mouse_y != 0 && !route.screen() && !device_screen && !device_cam {
         ry = 0.0;
     }
     // Snap turn: not in a device camera, not in a cutscene/workspot/braindance, not in a scene the port's own yaw
@@ -1727,6 +1773,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let in_cutscene_or_workspot =
         g_VRLocomotionState == 9 || g_bdActive.load(Ordering::Relaxed) != 0 || g_sceneTier.load(Ordering::Relaxed) >= 3;
     let snap_enabled = lc.snap_turn != 0
+        && !route.screen()
         && !device_cam
         && !in_cutscene_or_workspot
         && !cvr_cpp_scene_stick_yaw_armed()

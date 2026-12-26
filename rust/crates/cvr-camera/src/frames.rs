@@ -4,6 +4,45 @@ use crate::anchor::{av, compose_view_translation, rotate_anchor_yaw, AnchorRecip
 use cvr_body::cmath::{atan2, cos, sin};
 use cvr_body::xr::{conjugate_quat, multiply_quat, nlerp_quat, Quat};
 
+/// Only the rotation added to the gameplay camera. The controller and compositor
+/// paths always receive the real pose, including while watching a fixed screen.
+pub fn applied_head_xr(orientation: [f32; 4], screen: bool) -> [f32; 4] {
+    if screen { [0.0, 0.0, 0.0, 1.0] } else { orientation }
+}
+
+pub fn camera_head_rotation(orientation: [f32; 4], screen: bool) -> [f32; 4] {
+    let [x, y, z, w] = applied_head_xr(orientation, screen);
+    [x, -z, y, w]
+}
+
+/// The FPP limits, pitch hook and view composition must agree every frame.
+/// Looking up at the stationary screen cannot aim the game camera.
+pub fn lock_game_pitch(disable_mouse_y: bool, screen: bool) -> bool {
+    disable_mouse_y && !screen
+}
+
+#[test]
+fn screen_allows_native_pitch_and_restores_both_head_axes_on_exit() {
+    // Head pitched up and turned to one side relative to a world-space game yaw of 1 radian.
+    let head = [cos(0.3) * sin(0.1), sin(0.3) * cos(0.1), -sin(0.3) * sin(0.1), cos(0.3) * cos(0.1)];
+    let yaw = Quat { z: sin(0.5), w: cos(0.5), ..Quat::ZERO };
+    for screen in [false, true, false, true, false] {
+        assert_eq!(lock_game_pitch(true, screen), !screen);
+        assert!(!lock_game_pitch(false, screen));
+        let pitch = if lock_game_pitch(true, screen) { 0.0 } else { -0.4 };
+        let base = multiply_quat(yaw, Quat { x: sin(pitch * 0.5), w: cos(pitch * 0.5), ..Quat::ZERO });
+        let [x, y, z, w] = camera_head_rotation(head, screen);
+        let view = multiply_quat(base, Quat { x, y, z, w });
+        let composed = [view.x, view.y, view.z, view.w];
+        let expected_yaw = if screen { 1.0 } else { 1.6 };
+        let expected_pitch = if screen { -0.4 } else { 0.2 };
+        assert!((composition_base_yaw(&composed, &[0.0, 0.0, 0.0, 1.0]).unwrap() - expected_yaw).abs() < 1e-5);
+        assert!((2.0 * (view.y * view.z + view.x * view.w) - sin(expected_pitch)).abs() < 1e-5);
+        // The hand-off must remove precisely the rotation that was actually applied.
+        assert!((composition_base_yaw(&composed, &applied_head_xr(head, screen)).unwrap() - 1.0).abs() < 1e-5);
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HandViewFrame {

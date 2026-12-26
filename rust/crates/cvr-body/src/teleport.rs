@@ -1,10 +1,20 @@
-//! Opt-in, grounded stick teleport. All times in monotonic milliseconds.
+//! Opt-in stick teleport. All times in monotonic milliseconds.
 //! Only the game thread makes landing decisions. Input and XR never call the game.
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 pub const MODE: i32 = 2;
 pub type Stick = [f32; 2];
+
+static ACTIONS_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn actions_updated(active: bool) {
+    ACTIONS_UNTIL.store(if active { now_ms() + 120 } else { 0 }, std::sync::atomic::Ordering::Release);
+}
+
+pub fn actions_live() -> bool {
+    now_ms() < ACTIONS_UNTIL.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// A request must be acknowledged by the XR submitter before the game can
 /// move V. Repeated, synthetic and single-eye frames do not count. Deadlines
@@ -20,13 +30,17 @@ pub struct Blink {
 
 impl Blink {
     pub fn close(&mut self, now: u64) {
-        *self = Self { token: now + 1, until: now + 240, ..Self::default() };
+        *self = Self {
+            token: now + 1,
+            until: now + 240,
+            ..Self::default()
+        };
     }
     pub fn token(&self, now: u64) -> Option<u64> {
         (now < self.until && !(self.frames >= 2 && self.moved.is_some_and(|t| now >= t + 100))).then_some(self.token)
     }
     pub fn submitted(&mut self, token: u64, serial: u64) {
-        if self.token == token && self.last != Some(serial) {
+        if token != 0 && self.token == token && serial > self.last.unwrap_or(0) {
             self.last = Some(serial);
             self.frames = self.frames.saturating_add(1);
         }
@@ -60,20 +74,133 @@ pub fn now_ms() -> u64 {
 pub struct Input {
     pub stick: Option<Stick>,
     pub epoch: u64,
+    pub kind: Kind,
     at: u64,
 }
 
-static INPUT: Mutex<Input> = Mutex::new(Input { stick: None, epoch: 0, at: 0 });
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Kind {
+    #[default]
+    Walk,
+    Jump,
+    Evade,
+    Swim {
+        vertical: f32,
+        dive: bool,
+        vertical_only: bool,
+    },
+}
+
+/// Translate the logical controls after the left-handed swap. Stick Y on
+/// the turn hand controls depth. A pure vertical push also arms the gesture.
+pub fn controls(route: crate::comfort::Route, axis: Stick, turn_y: f32, jump: bool) -> (Stick, Kind) {
+    let horizontal = axis[0].hypot(axis[1]);
+    if route.water() {
+        let vertical = ((turn_y.abs() - 0.35) / 0.60).clamp(0., 1.) * turn_y.signum();
+        let vertical_only = horizontal < 0.2;
+        let stick = if vertical_only { [0., vertical] } else { axis };
+        (
+            stick,
+            Kind::Swim {
+                vertical,
+                dive: route == crate::comfort::Route::Diving,
+                vertical_only,
+            },
+        )
+    } else if turn_y >= 0.85 && !jump {
+        (if horizontal < 0.2 { [0., 1.] } else { axis }, Kind::Evade)
+    } else {
+        (axis, if jump { Kind::Jump } else { Kind::Walk })
+    }
+}
+
+impl Kind {
+    pub fn delta(self, axis: Stick, forward: Stick, yaw: f32) -> Option<Stick> {
+        let [x, y] = offset(axis, forward, yaw)?;
+        match self {
+            Kind::Swim { vertical_only: true, .. } => Some([0., 0.]),
+            Kind::Evade => {
+                let k = 1.5 / x.hypot(y);
+                Some([x * k, y * k])
+            }
+            _ => Some([x, y]),
+        }
+    }
+}
+
+/// A two-stick gesture is released when *both* sticks return. Never silently
+/// turn a sideways dodge into a forward dash as the movement stick springs back.
+#[derive(Default)]
+pub struct Combo {
+    held: Option<(Stick, Kind)>,
+    route: crate::comfort::Route,
+}
+
+impl Combo {
+    pub fn sample(&mut self, route: crate::comfort::Route, axis: Stick, turn_y: f32, jump: bool) -> (Stick, Kind) {
+        if route != self.route {
+            self.held = None;
+            self.route = route;
+        }
+        let mag = axis[0].hypot(axis[1]);
+        if !mag.is_finite() || !turn_y.is_finite() {
+            self.held = None;
+            return ([f32::NAN; 2], Kind::Walk);
+        }
+        let current = controls(route, axis, turn_y, jump);
+        let side = if route.water() { turn_y.abs() } else { turn_y.max(0.) };
+        if mag < 0.15 && side < 0.35 {
+            self.held = None;
+            return current;
+        }
+        if let Some((previous, kind)) = self.held {
+            match kind {
+                Kind::Jump if !route.water() => {
+                    // The button may spring up one poll before the stick.
+                    // Keep the displayed jump until neutral or cancellation.
+                    self.held = Some((axis, kind));
+                    return (axis, kind);
+                }
+                Kind::Evade => {
+                    let aim = if mag > 0.4 { axis } else { previous };
+                    self.held = Some((aim, kind));
+                    return (aim, kind);
+                }
+                Kind::Swim {
+                    vertical,
+                    vertical_only: false,
+                    ..
+                } if route.water() && vertical != 0. && (mag < 0.25 || side < 0.4) => return (previous, kind),
+                _ => {}
+            }
+        }
+        self.held = Some(current);
+        current
+    }
+}
+
+static INPUT: Mutex<Input> = Mutex::new(Input {
+    stick: None,
+    epoch: 0,
+    kind: Kind::Walk,
+    at: 0,
+});
 
 /// None on any lost input, click, or context switch. Even a cancellation between
 /// two game frames must invalidate a held aim and any pending release.
 pub fn publish(stick: Option<Stick>) {
+    publish_controls(stick.map(|s| (s, Kind::Walk)));
+}
+
+pub fn publish_controls(controls: Option<(Stick, Kind)>) {
     let mut i = INPUT.lock().unwrap_or_else(|p| p.into_inner());
+    let (stick, kind) = controls.map_or((None, Kind::Walk), |(s, k)| (Some(s), k));
     let now = now_ms();
     if stick.is_none() || now.saturating_sub(i.at) > 150 {
         i.epoch = i.epoch.wrapping_add(1);
     }
     i.stick = stick;
+    i.kind = kind;
     i.at = now;
 }
 
@@ -113,9 +240,7 @@ pub enum Action {
 /// The player must not have been pushed away and the destination floor
 /// must still agree with the one shown before release.
 pub fn same_landing(start: [f32; 3], from: [f32; 3], preview: [f32; 3], target: [f32; 3]) -> bool {
-    let near = |a: [f32; 3], b: [f32; 3], tolerance: f32| {
-        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() <= tolerance * tolerance
-    };
+    let near = |a: [f32; 3], b: [f32; 3], tolerance: f32| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>() <= tolerance * tolerance;
     near(start, from, 0.25) && near(preview, target, 0.08)
 }
 
@@ -124,7 +249,12 @@ enum Phase {
     #[default]
     Blocked,
     Idle,
-    Aiming { start: u64, preview: u64, previous: Stick, released: Option<u64> },
+    Aiming {
+        start: u64,
+        preview: u64,
+        previous: Stick,
+        released: Option<u64>,
+    },
     Closing(u64),
 }
 
@@ -157,11 +287,21 @@ impl Gesture {
             }
             Idle => {
                 if mag >= 0.25 {
-                    self.phase = Aiming { start: now, preview: now, previous: stick, released: None };
+                    self.phase = Aiming {
+                        start: now,
+                        preview: now,
+                        previous: stick,
+                        released: None,
+                    };
                     return Action::Preview(stick);
                 }
             }
-            Aiming { start, preview, previous, released } => {
+            Aiming {
+                start,
+                preview,
+                previous,
+                released,
+            } => {
                 if neutral {
                     let since = *released.get_or_insert(now);
                     if since - *start < 80 {
@@ -209,6 +349,63 @@ mod tests {
     use super::*;
     use Action::*;
     #[test]
+    fn a_jump_lasts_until_neutral_but_not_across_modes() {
+        use crate::comfort::Route::*;
+        let mut c = Combo::default();
+        let forward = [0., 0.8];
+        assert_eq!(c.sample(Foot, forward, 0., true).1, Kind::Jump);
+        assert_eq!(c.sample(Foot, forward, 0., false).1, Kind::Jump);
+        c.sample(Foot, [0., 0.], 0., false);
+        assert_eq!(c.sample(Foot, forward, 0., false).1, Kind::Walk);
+        assert_eq!(c.sample(Foot, forward, 1., false).1, Kind::Evade);
+        assert!(matches!(c.sample(Diving, forward, 0., false).1, Kind::Swim { dive: true, .. }));
+        c.sample(Diving, forward, 1., false);
+        assert!(matches!(
+            c.sample(Surface, forward, 0., false).1,
+            Kind::Swim {
+                dive: false,
+                vertical: 0.,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn mixed_sticks_keep_direction_until_both_return() {
+        use crate::comfort::Route::*;
+        for (left, right) in [([0., 0.], 1.), ([-1., 0.], 0.)] {
+            let mut c = Combo::default();
+            for mode in [Foot, Diving] {
+                let aim = c.sample(mode, [-1., 0.], 1., false);
+                assert_eq!(c.sample(mode, left, right, false), aim);
+                assert_eq!(c.sample(mode, [0., 0.], 0., false).0, [0., 0.]);
+            }
+        }
+    }
+    #[test]
+    fn jump_evade_and_depth_controls_cannot_be_confused() {
+        use crate::comfort::Route::*;
+        let jump = controls(Foot, [-1., 0.], 0., true);
+        assert_eq!(jump.1, Kind::Jump);
+        let dash = controls(Foot, [0., 0.], 1., false);
+        assert_eq!(dash.1, Kind::Evade);
+        assert_eq!(dash.1.delta(dash.0, [0., 1.], 0.), Some([0., 1.5]));
+        for wet in [Surface, Diving] {
+            for y in [-1., 1.] {
+                let (s, k) = controls(wet, [0., 0.], y, false);
+                assert_eq!(s, [0., y]);
+                assert_eq!(k.delta(s, [0., 1.], 0.), Some([0., 0.]));
+                assert_eq!(
+                    k,
+                    Kind::Swim {
+                        vertical: y,
+                        vertical_only: true,
+                        dive: wet == Diving
+                    }
+                );
+            }
+        }
+    }
+    #[test]
     fn blink_requires_own_ack_and_two_new_frames_after_the_move() {
         let mut b = Blink::default();
         b.close(10);
@@ -217,6 +414,7 @@ mod tests {
         b.close(60);
         let token = b.token(70).unwrap();
         b.submitted(old, 3);
+        b.submitted(token, 0);
         assert!(!b.covered(75));
         b.submitted(token, 5);
         assert!(b.covered(80));
@@ -225,6 +423,8 @@ mod tests {
         b.submitted(token, 5);
         b.submitted(token, 6);
         b.submitted(token, 6);
+        b.submitted(token, 4);
+        b.submitted(token, 6);
         assert_eq!(b.token(190), Some(token));
         b.submitted(token, 7);
         assert_eq!(b.token(200), None);
@@ -232,7 +432,10 @@ mod tests {
         assert!(b.token(800).is_none());
     }
     fn sample(axis: f32) -> Input {
-        Input { stick: Some([0., axis]), ..Input::default() }
+        Input {
+            stick: Some([0., axis]),
+            ..Input::default()
+        }
     }
     #[test]
     fn a_push_or_a_new_floor_invalidates_a_green_preview() {

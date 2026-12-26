@@ -139,7 +139,8 @@ fn load(at: *const AtomicU32) -> u32 {
     unsafe { at.as_ref() }.map_or(0, |a| a.load(Ordering::Relaxed))
 }
 fn enabled(r: &Runtime) -> bool {
-    load(r.enabled) != 0
+    // A flat display exposes pixels normally hidden behind the lenses.
+    load(r.enabled) != 0 && !cvr_body::comfort::screen_active()
 }
 fn radius(r: &Runtime) -> f32 {
     f32::from_bits(load(r.radius))

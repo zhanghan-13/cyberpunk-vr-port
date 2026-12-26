@@ -2913,11 +2913,33 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         changed |= ui::combo_z(
             c"Movement mode",
             &mut st.xrMovementSpeedMode,
-            b"Fixed\0Analog\0Teleport (on foot)\0\0",
+            b"Fixed\0Analog\0Comfort teleport\0\0",
         );
         ui::tooltip(
-            c"Fixed keeps one speed. Analog follows stick travel.\nTeleport uses headset facing. Push the move stick to aim (0.4-5 m).\nRelease to teleport or click the stick to cancel. Driving and swimming stay continuous.",
+            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. Vehicles and scripted motion use a fixed screen.",
         );
+        if st.xrMovementSpeedMode == 2 {
+            use cvr_settings::live_controls::{SCREEN_WIDTH_CM, SWIM_ON_SCREEN};
+            use std::sync::atomic::Ordering::Relaxed;
+            let mut width = SCREEN_WIDTH_CM.load(Relaxed);
+            if ui::slider_int_fmt(c"Fixed screen width", &mut width, 140, 320, c"%d cm") {
+                SCREEN_WIDTH_CM.store(width.clamp(140, 320), Relaxed);
+                changed = true;
+            }
+            let mut swim_screen = SWIM_ON_SCREEN.load(Relaxed);
+            if ui::checkbox(c"Swim on fixed screen", &mut swim_screen) {
+                SWIM_ON_SCREEN.store(swim_screen, Relaxed);
+                changed = true;
+            }
+            let mut always = cvr_body::comfort::ALWAYS_SCREEN.load(Relaxed);
+            if ui::checkbox(c"Always use fixed screen (session)", &mut always) {
+                cvr_body::comfort::ALWAYS_SCREEN.store(always, Relaxed);
+            }
+            ui::tooltip(c"Keep native controls for missions requiring continuous movement. Turn this off to resume teleporting.");
+            if ui::button(c"Recenter fixed screen") {
+                cvr_body::comfort::recenter_screen();
+            }
+        }
         ui::begin_disabled(st.xrMovementSpeedMode == 2);
         let mut move_source = st.xrMovementSource;
         if !(0..=3).contains(&move_source) {

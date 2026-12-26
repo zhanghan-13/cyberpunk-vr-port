@@ -125,6 +125,7 @@ mod reload_probe;
 mod reload_reach;
 mod dev_cmd;
 mod teleport;
+mod teleport_water;
 mod dev_devices;
 pub(crate) mod quickboot;
 pub(crate) mod arm_b;

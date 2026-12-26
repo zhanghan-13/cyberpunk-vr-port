@@ -174,7 +174,7 @@ static FINGERS: Mutex<[cvr_input::trigger::FingerPull; 2]> = Mutex::new([cvr_inp
 /// The session is not focused any more: the PSVR2 system button and the D-pad shift are released; a stopped or
 /// unfocused session may not publish another frame, so a held pull is released too.
 pub fn focus_lost() {
-    TELEPORT_INPUT_UNTIL.store(0, Ordering::Release);
+    cvr_body::teleport::actions_updated(false);
     cvr_body::teleport::publish(None);
     let g = INPUT.lock.lock();
     let c = INPUT.controller.get(&g);
@@ -541,10 +541,8 @@ unsafe fn read_vec2(session: xr::Session, action: u64, path: u64) -> Option<(f32
 
 // XInput may poll an old snapshot repeatedly. An inactive OpenXR action
 // reports zero axes, which must never be mistaken for a deliberate release.
-static TELEPORT_INPUT_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 pub fn teleport_input_live() -> bool {
-    cvr_body::teleport::now_ms() < TELEPORT_INPUT_UNTIL.load(Ordering::Acquire)
+    cvr_body::teleport::actions_live()
 }
 
 static TRIANGLE_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -880,10 +878,10 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             // particular when the sticks are swapped. That zero isn't release.
             let chord_or_click = ui[hand].stick_click || ui[0].stick_click || chord.dpad_used
                 || chord.triangle_shift || chord.thumbrest_shift;
-            if finger_input && stick_active[hand] && !chord_or_click && f.pose_valid[hand] {
-                TELEPORT_INPUT_UNTIL.store(cvr_body::teleport::now_ms() + 120, Ordering::Release);
-            } else {
-                TELEPORT_INPUT_UNTIL.store(0, Ordering::Release);
+            // Either thumbstick can commit a move, even when the other is centred.
+            let live = finger_input && stick_active == [true; 2] && !chord_or_click && f.pose_valid == [true; 2];
+            cvr_body::teleport::actions_updated(live);
+            if !live {
                 cvr_body::teleport::publish(None);
             }
         }

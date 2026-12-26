@@ -283,6 +283,10 @@ unsafe fn subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool {
     unsafe { cvr_cpp_settings_parse_subsystem(which, line, s) }
 }
 
+// Separate from the C++-shared block so both layouts keep their offsets.
+pub static SCREEN_WIDTH_CM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(220);
+pub static SWIM_ON_SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
 /// must be selected explicitly, so out-of-range values fall back to fixed.
 pub fn movement_speed_mode(value: i32) -> i32 {
@@ -1086,6 +1090,14 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrMovementSource = intValue;
                 break 'line;
             }
+            if try_parse_int_key(line, c"xr_teleport_screen_cm", &mut intValue) {
+                SCREEN_WIDTH_CM.store(intValue.clamp(140, 320), std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
+            if try_parse_int_key(line, c"xr_teleport_swim_screen", &mut intValue) {
+                SWIM_ON_SCREEN.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
             if try_parse_int_key(line, c"xr_movement_speed_mode", &mut intValue) {
                 v.xrMovementSpeedMode = movement_speed_mode(intValue);
                 break 'line;
@@ -1388,6 +1400,25 @@ mod migration_tests {
     fn zeroed_values() -> LiveControlsValues {
         // SAFETY: plain numeric fields.
         unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn comfort_screen_settings_parse_and_clamp_without_changing_mode() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = zeroed_values();
+        for (line, width, swim) in [
+            (c"xr_teleport_screen_cm=50", 140, false),
+            (c"xr_teleport_swim_screen=1", 140, true),
+            (c"xr_teleport_screen_cm = 450", 320, true),
+            (c"xr_teleport_swim_screen=0", 320, false),
+            (c"xr_teleport_screen_cm=220", 220, false),
+        ] {
+            // SAFETY: a static C string and the same null subsystem as the ini tests.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(SCREEN_WIDTH_CM.load(Relaxed), width);
+            assert_eq!(SWIM_ON_SCREEN.load(Relaxed), swim);
+            assert_eq!(v.xrMovementSpeedMode, 0);
+        }
     }
 
     #[test]

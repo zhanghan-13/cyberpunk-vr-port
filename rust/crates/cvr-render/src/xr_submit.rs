@@ -38,6 +38,7 @@ struct Eye {
 }
 
 struct Submit {
+    screen: crate::comfort_screen::Screen,
     eyes: Vec<Eye>,
     rtv_heap: Option<ID3D12DescriptorHeap>,
     allocators: [Option<ID3D12CommandAllocator>; cvr_gpu::SUBMIT_RING],
@@ -64,6 +65,7 @@ static SUBMIT: LazyLock<Mutex<Submit>> = LazyLock::new(|| {
     let mut last_submission: LastSubmission = unsafe { core::mem::zeroed() };
     last_submission.quad.ty = xr::StructureType::COMPOSITION_LAYER_QUAD;
     Mutex::new(Submit {
+        screen: Default::default(),
         eyes: Vec::new(),
         rtv_heap: None,
         allocators: [const { None }; cvr_gpu::SUBMIT_RING],
@@ -531,7 +533,9 @@ pub extern "C" fn cvr_xr_submit_last_serial() -> u64 {
 /// The eye swapchains destroyed with the session (Shutdown).
 #[no_mangle]
 pub extern "C" fn cvr_xr_submit_destroy_swapchains() {
-    submit().destroy_swapchains();
+    let mut s = submit();
+    s.screen = Default::default();
+    s.destroy_swapchains();
 }
 /// The ring's event, fence, lists and allocators and the RTV heap released (Shutdown).
 #[no_mangle]
@@ -602,10 +606,24 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
     };
     let mut guard = submit();
     let s = &mut *guard;
+    let p = c.head_pose.position;
+    let q = c.head_pose.orientation;
+    let (screen, changed) = s.screen.begin(
+        cvr_body::comfort::screen_active(),
+        [cvr_body::comfort::screen_epoch(), c.tracking_origin, c.local_space],
+        c.menu_rect_active,
+        c.head_located.then_some(([p.x, p.y, p.z], [q.x, q.y, q.z, q.w])),
+        cvr_xr::presented::PRESENTED.present_count.load(Relaxed),
+    );
+    if changed {
+        // Never reproject a full-screen driving frame if the first quad is late.
+        s.last_copy.valid = false;
+        s.last_submission.valid = false;
+    }
     // SAFETY (whole body): the submit's live resources and the caller's objects.
     unsafe {
-        if c.should_render && c.mono_ready && c.view_count as usize == s.eyes.len() {
-            if cycle_picture(c, s) {
+        if c.should_render && c.mono_ready && c.view_count > 0 && c.view_count as usize == s.eyes.len() {
+            if cycle_picture(c, s, screen) {
                 return true;
             }
         } else if diagnostics() && c.mono_enabled {
@@ -619,6 +637,12 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
             );
         }
 
+        // A missed acquisition or a missing RTV during a blink must leave
+        // the compositor empty. A held pre-blink image would reveal travel.
+        if cvr_body::teleport::blink().token(cvr_body::teleport::now_ms()).is_some() {
+            s.last_submission.valid = false;
+            s.last_copy.valid = false;
+        }
         // NOTHING NEW THIS CYCLE: the last accepted frame again, with its own poses, so the runtime reprojects it to
         // this display time; only when that is impossible does the end go out empty (cvr_xr::resubmit).
         let mut eyes = [0u64; 2];
@@ -673,13 +697,14 @@ pub unsafe extern "C" fn cvr_xr_cycle_submit(input: *const CycleSubmitIn) -> boo
 ///
 /// # Safety
 /// As cvr_xr_cycle_submit.
-unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
+unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit, screen: Option<crate::comfort_screen::Anchor>) -> bool {
     // SAFETY (whole body): as the caller promises.
     unsafe {
         let view_count = c.view_count;
         let stereo_submit = read(&*(&raw const CyberpunkVR_StereoSubmit)) != 0;
         let mut mono_source: *mut c_void = core::ptr::null_mut();
         let mut vrcam_eye: *mut c_void = core::ptr::null_mut();
+        let mut second_reused = false;
         let mut read_fence = 0u64;
         let mut serial = 0u64;
         let mut poses: [xr::Posef; 2] = core::mem::zeroed();
@@ -786,6 +811,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 has_view = taken.has_view;
                 inputs = taken.inputs;
                 vrcam_eye = taken.second;
+                second_reused = taken.second_reused;
                 catch_up_real = take_res.catch_up_real;
                 if taken.second_reused && diagnostics() {
                     CyberpunkVR_DebugVrcamEyeReused.fetch_add(1, Relaxed);
@@ -818,6 +844,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 inputs = owed.inputs;
                 hud = owed.hud;
                 catch_up_real = false;
+                second_reused = false;
                 CyberpunkVR_XrPendingDirect.fetch_add(1, Relaxed);
             }
         }
@@ -917,6 +944,7 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
 
         // THE CYCLE'S SELECTION (framegen_presenter.rs): the pair's frame, its read lease and the presenter's choice;
         // the poses, FOVs, labels, serial and capture time follow the selected pixels.
+        let input_serial = serial;
         let captured = CapturedSelectIn {
             device: c.device,
             queue: synthesis_queue,
@@ -1016,6 +1044,14 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                     }
                 }
             }
+            // A presenter can select a different (older) endpoint. The
+            // second-eye freshness we observed applies only to this input.
+            let fresh_capture = serial == input_serial
+                && serial > s.last_submitted_serial
+                && !dark && !c.menu_rect_active && !(fg_selected && picked.synthetic)
+                && crate::comfort_screen::complete_source(
+                    stereo_submit && view_count >= 2, !vrcam_eye.is_null(), second_reused,
+                );
             let end = CycleEndIn {
                 release_ok: false,
                 depth_ok: false,
@@ -1098,9 +1134,10 @@ unsafe fn cycle_picture(c: &CycleSubmitIn, s: &mut Submit) -> bool {
                 },
                 depth: c.depth,
             };
-            let accepted = crate::xr_cycle_end::cycle_copies(&mut copies);
+            let accepted = crate::xr_cycle_end::cycle_copies(&mut copies, screen, fresh_capture);
             read_fence = copies.end.captured_read_fence;
             if accepted {
+                s.screen.submitted(serial, !fresh_capture || copies.end.curtain_shut || copies.end.menu_blink > 0.0);
                 return true;
             }
         }

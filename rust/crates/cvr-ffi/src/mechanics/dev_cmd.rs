@@ -297,6 +297,7 @@ fn help_text() -> String {
     [
         "Available dev_cmd commands (chain multiple with ';', pause with 'wait <sec>'):",
         "  ping | help | clear",
+        "  comfort (locomotion route, tracking, preview and last requested step)",
         "  god | carry [kg] | wanted [0-5] | roof [x y] | teleport <x> <y> <z> [yaw]",
         "  weapon <record> | equip <record> | ammo <n> | holster | hand <left|right>",
         "  npc <record> [dist] | npc hostile | npc clear",
@@ -317,6 +318,7 @@ fn run(line: &str) -> (String, bool) {
     match cmd {
         "help" | "?" => (help_text(), false),
         "ping" => ("pong".into(), false),
+        "comfort" => (super::teleport::status(), false),
         "gun" => (format!("gun: {}", super::gun_flight::dev(rest)), false),
         "holsters" => {
             let answer = if rest.trim() == "drawn" { super::holster::dev_drawn(1) } else { super::holster::dev(rest) };

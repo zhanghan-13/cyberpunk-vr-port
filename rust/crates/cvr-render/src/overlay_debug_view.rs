@@ -85,7 +85,18 @@ pub extern "C" fn cvr_overlay_debug_view() {
             segments[end] = Segment { a, b, color: if marker.valid { 1 } else { 2 } };
             end += 1;
         });
-        crate::world_markers::located_camera()
+        let camera = crate::world_markers::located_camera();
+        if let Some((head, q)) = camera {
+            let world = |p| {
+                let v = rotate(p, q);
+                [head[0] + v[0], head[1] + v[1], head[2] + v[2]]
+            };
+            marker.cue(|a, b| {
+                segments[end] = Segment { a: world(a), b: world(b), color: if marker.valid { 1 } else { 2 } };
+                end += 1;
+            });
+        }
+        camera
     } else if count > 0 {
         debug_camera()
     } else {

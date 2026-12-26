@@ -12,6 +12,7 @@
 //! The submit's resources and the cycle's records are xr_submit.rs's, which builds the cycle's input; the frame
 //! generator's selection is the presenter's (framegen_presenter.rs), the captured reads' leases the capture state's
 //! (xr_capture_state.rs).
+use crate::comfort_screen::Anchor;
 use core::ffi::c_void;
 
 use cvr_crt::{format, Arg};
@@ -151,7 +152,7 @@ pub(crate) unsafe fn release_captured_read(submit: *mut c_void, resource: *mut c
 /// # Safety
 /// `c` is the cycle's record as documented: `projection_views` holds `view_count` views, the pointers are
 /// OpenXRManager's members, the overlay and panel the manager's Rust objects.
-unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_layer::Cycle) -> bool {
+unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_layer::Cycle, screen: Option<(Anchor, usize)>) -> bool {
     // SAFETY (whole body): as the caller promises.
     unsafe {
         let views = core::slice::from_raw_parts_mut(c.projection_views, c.view_count as usize);
@@ -163,6 +164,9 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
             }
         }
         if !c.release_ok {
+            // One eye may have advanced. The cached handles now refer to
+            // different images even though the previous poses are unchanged.
+            (*c.last_submission).valid = false;
             last_copy.valid = false;
             return false;
         }
@@ -179,7 +183,12 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
         let mut layers: [*const xr::CompositionLayerBaseHeader; LAYERS] =
             [core::ptr::null(); LAYERS];
 
-        if c.menu_rect_active {
+        if let Some((anchor, eye)) = screen {
+            // One opaque, world-stationary image for BOTH eyes. No projection
+            // underneath it, no head-follow and no virtual menu input capture.
+            layer_quad = anchor.quad(c.local_space, views[eye].sub_image, cvr_body::comfort::screen_width_m());
+            layers[0] = layer(&layer_quad);
+        } else if c.menu_rect_active {
             layer_quad.space = xr::Space::from_raw(c.local_space);
             layer_quad.eye_visibility = xr::EyeVisibility::BOTH;
             layer_quad.sub_image = views[0].sub_image;
@@ -261,7 +270,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
         crate::menu_lobby::trace_boot_text(|| format!(
             "end layers {} first {} curtain_shut {} blink {:.2}",
             end_info.layer_count,
-            if c.menu_rect_active { "quad" } else { "projection" },
+            if screen.is_some() { "comfort screen" } else if c.menu_rect_active { "quad" } else { "projection" },
             c.curtain_shut,
             c.menu_blink
         ));
@@ -299,6 +308,9 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
         cvr_xr::xr_rates::cvr_xr_accumulate_cycle(c.wait_enter_ms, c.wait_ms, c.display_period);
         if end_res < 0 {
             last_copy.valid = false;
+            if c.acquired_eyes.iter().any(|&acquired| acquired) {
+                (*c.last_submission).valid = false;
+            }
         } else if !c.reuse_images {
             // What went into the swapchains: a repeat of this captured frame may submit them again without copying.
             last_copy.valid = c.view_count == 2
@@ -344,7 +356,7 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
                 c.last_submission,
                 views.as_ptr(),
                 c.view_count,
-                c.menu_rect_active,
+                c.menu_rect_active || screen.is_some(),
                 c.local_space,
                 c.display_time,
                 color_handles.as_ptr(),
@@ -532,13 +544,28 @@ unsafe extern "C" fn profile_submitted(
 ///
 /// # Safety
 /// `c` as documented: live objects; `swaps` and `end.projection_views` hold `end.view_count`.
-pub(crate) unsafe fn cycle_copies(c: &mut CycleCopiesIn) -> bool {
+pub(crate) unsafe fn cycle_copies(c: &mut CycleCopiesIn, screen: Option<Anchor>, fresh_capture: bool) -> bool {
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Direct3D12::{
         ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12PipelineState,
     };
     // SAFETY (whole body): as the caller promises.
     unsafe {
+        // Mask every active blink, even if the game moved to a shared
+        // screen. EyeCopy skips the eyelids without an RTV. Refuse before
+        // resetting the command list, so the fallback submits no layers.
+        let teleport = cvr_body::teleport::blink().token(cvr_body::teleport::now_ms());
+        if teleport.is_some() {
+            let swaps = core::slice::from_raw_parts(c.swaps, c.end.view_count as usize);
+            if !swaps.iter().all(|s| {
+                s.image_count > 0 && s.rtv_count >= s.image_count && !s.rtvs.is_null()
+                    && core::slice::from_raw_parts(s.rtvs, s.image_count as usize).iter().all(|&h| h != 0)
+            }) {
+                (*c.end.last_copy).valid = false;
+                (*c.end.last_submission).valid = false;
+                return false;
+            }
+        }
         let (Some(allocator), Some(list)) = (
             ID3D12CommandAllocator::from_raw_borrowed(&c.allocator),
             ID3D12GraphicsCommandList::from_raw_borrowed(&c.list),
@@ -551,7 +578,7 @@ pub(crate) unsafe fn cycle_copies(c: &mut CycleCopiesIn) -> bool {
             return false;
         }
         let profile = cvr_gpu::stage_profile::cvr_gpu_stage_begin(c.list);
-        let accepted = copies(c, profile.cast());
+        let accepted = copies(c, profile.cast(), screen, teleport, fresh_capture);
         cvr_gpu::stage_profile::cvr_gpu_stage_free(profile);
         accepted
     }
@@ -559,13 +586,14 @@ pub(crate) unsafe fn cycle_copies(c: &mut CycleCopiesIn) -> bool {
 
 /// # Safety
 /// As cycle_copies; `profile` the cycle's batch or null.
-unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
+unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void, screen: Option<Anchor>, teleport: Option<u64>, fresh_capture: bool) -> bool {
     use core::sync::atomic::Ordering::Relaxed;
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
     // SAFETY (whole body): as the caller promises.
     unsafe {
         let view_count = c.end.view_count as usize;
+        let screen = screen.map(|anchor| (anchor, (c.frame_main_eye as usize).min(view_count.saturating_sub(1))));
         let swaps = core::slice::from_raw_parts(c.swaps, view_count);
         let views = core::slice::from_raw_parts_mut(c.end.projection_views, view_count);
         let last_copy = &mut *c.end.last_copy;
@@ -575,13 +603,6 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         // The lobby's curtain, and its intro's picture in that dark, are in the frame itself: with the curtain shut
         // only the separate quads go.
         let curtain_shut = crate::menu_lobby::curtain() >= 1.0;
-        // EyeCopy can still succeed without a render-target view, in which
-        // case its eyelid pass is skipped. Never acknowledge such a frame.
-        let teleport = cvr_body::teleport::blink().token(cvr_body::teleport::now_ms())
-            .filter(|_| swaps.len() == 2 && swaps.iter().all(|s| {
-                s.image_count > 0 && s.rtv_count >= s.image_count && !s.rtvs.is_null()
-                    && core::slice::from_raw_parts(s.rtvs, s.image_count as usize).iter().all(|&h| h != 0)
-            }));
         let menu_blink = if c.mono_dark || teleport.is_some() {
             1.0
         } else {
@@ -619,7 +640,7 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
         let eye_sources = [source_of(0), source_of(1)];
         let serial = c.end.present_serial;
         let repeat = last_copy.valid && serial != 0 && last_copy.serial == serial;
-        let reuse_images = c.reuse_switch
+        let reuse_images = screen.is_none() && c.reuse_switch
             && repeat
             && view_count == 2
             && !c.framegen_enabled
@@ -668,7 +689,9 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
                 plan.poses[eye] = views[eye].pose;
                 plan.fovs[eye] = views[eye].fov;
             }
-            if !reuse_images {
+            // Keep both HUD transforms, but only acquire and copy the one
+            // image the shared quad will submit. Never cache it as stereo.
+            if !reuse_images && screen.is_none_or(|(_, active_eye)| eye == active_eye) {
                 let copy = cvr_xr::swapchains::EyeCopy {
                     swapchain: swap.handle,
                     images: swap.images,
@@ -719,7 +742,7 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             value: *c.fence_value + 1,
             profile: profile.cast(),
         };
-        let use_depth_layer = crate::depth_layer::cycle(
+        let use_depth_layer = screen.is_none() && crate::depth_layer::cycle(
             &c.depth,
             &target,
             reuse_images,
@@ -795,11 +818,14 @@ unsafe fn copies(c: &mut CycleCopiesIn, profile: *const c_void) -> bool {
             c.end.acquired_eyes[eye] = eye < view_count && acquired_eyes[eye];
         }
         c.end.eye_sources = eye_sources;
-        let accepted = cycle_end(&c.end, c.fence, &depth);
+        let accepted = cycle_end(&c.end, c.fence, &depth, screen);
         if let Some(token) = teleport {
-            if accepted && c.end.should_render && !c.end.menu_rect_active && !c.mono_dark
-                && !c.end.fg_synthetic && !reuse_images && view_count == 2
-                && c.end.acquired_eyes == [true, true]
+            // A shared screen also got the blackout above, but a menu or
+            // screen frame can never authorize movement. For a native mono
+            // runtime the single requested view is the complete view set.
+            if accepted && fresh_capture && screen.is_none() && !curtain_shut
+                && c.end.should_render && !reuse_images && (1..=2).contains(&view_count)
+                && c.end.acquired_eyes[..view_count].iter().all(|&acquired| acquired)
             {
                 cvr_body::teleport::blink().submitted(token, c.end.present_serial);
             }

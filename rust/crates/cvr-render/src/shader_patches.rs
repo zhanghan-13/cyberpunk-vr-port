@@ -1094,7 +1094,7 @@ fn bind_alternate(e: &Entry) -> Option<*mut c_void> {
 fn bind_es_ham(e: &Entry, on: usize) -> Option<*mut c_void> {
     e.patch.es_ham[on].as_ref()?;
     let c = counters();
-    if !engine_stereo() || a32(c.ham_patch).load(Ordering::Relaxed) == 0 || a32(c.hidden_area_enabled).load(Ordering::Relaxed) == 0 || menu_mode() != 0 {
+    if !engine_stereo() || a32(c.ham_patch).load(Ordering::Relaxed) == 0 || a32(c.hidden_area_enabled).load(Ordering::Relaxed) == 0 || menu_mode() != 0 || cvr_body::comfort::screen_active() {
         return None;
     }
     let generation = ES_GENERATION.load(Ordering::Acquire);
@@ -1438,7 +1438,7 @@ pub fn bind(pso: &ID3D12PipelineState, side: i32) -> *mut c_void {
         return fallback(e, raw);
     }
     let Some(entry) = e else { return raw };
-    if !(0..=1).contains(&side) || a32(c.hidden_area_enabled).load(Ordering::Relaxed) == 0 || menu_mode() != 0 || engine_stereo() {
+    if !(0..=1).contains(&side) || a32(c.hidden_area_enabled).load(Ordering::Relaxed) == 0 || menu_mode() != 0 || engine_stereo() || cvr_body::comfort::screen_active() {
         return fallback(e, raw);
     }
     let side = side as usize;

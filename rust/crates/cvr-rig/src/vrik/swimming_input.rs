@@ -144,6 +144,17 @@ unsafe fn context_allowed() -> bool {
 pub extern "C" fn cvr_swimming_active() -> bool {
     state().present(now_us())
 }
+
+pub fn comfort_state() -> i32 {
+    let s = state();
+    // Climbing (3) can outlast HighLevel::Swimming and head submersion.
+    let context = s.water_context || s.state == 3;
+    if presence_fresh(s.player, cvr_roomscale_player_identity(), s.stamp, now_us(), s.state, context) {
+        s.state
+    } else {
+        0
+    }
+}
 /// The context the native locomotion sampler just used, bound when its provider is GetPlayer()'s.
 #[no_mangle]
 pub unsafe extern "C" fn cvr_swimming_bind_native_input(locomotion: *mut c_void) {
@@ -293,6 +304,13 @@ pub extern "C" fn cvr_swimming_reset_input() {
 }
 #[no_mangle]
 pub unsafe extern "C" fn cvr_swimming_update_input(controllers: *const VrController, manual_back: bool, out: *mut SwimInput) {
+    // A previous breaststroke can still own MoveY for over a second.
+    let route = cvr_body::comfort::route();
+    if route.water() || route == cvr_body::comfort::Route::Settling {
+        state().clear();
+        *out = SwimInput::default();
+        return;
+    }
     let c = *controllers;
     let context = context_allowed();
     {
