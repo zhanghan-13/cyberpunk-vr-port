@@ -389,6 +389,7 @@ pub fn resolve_cyberware_chord(
 
 /// The deferred L3 (sprint) and the scanner's click: the raw left click's owners (cvr_input::scanner).
 struct ClickOwners {
+    comfort: cvr_input::dialogue::StickClicks,
     skip_key: cvr_body::comfort_skip::MenuKey,
     deferred: cvr_input::scanner::DeferredLeftStickClick,
     scanner: cvr_input::scanner::ScannerClick,
@@ -431,6 +432,8 @@ extern "C" {
     fn GetMenuMode() -> i32;
     fn cvr_menu_lobby_world_shown() -> bool;
     fn cvr_vrmenu_captures_buttons() -> bool;
+    fn cvr_cpp_is_driving() -> bool;
+    fn cvr_input_scanner_vision() -> i32;
     /// Mounted in a vehicle (cvr-render vrcore_exports): a hand on the wheel, RB the radio's.
     static g_isInVehicle: bool;
     /// The scanner gesture's switch and its ear zone (cvr-render input_exports.rs).
@@ -573,7 +576,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let mut chord = Chord::default();
         let mut trigger_active = [false; 2];
         let mut stick_active = [false; 2];
-        let mut left_click_valid = false;
+        let mut click_active = [false; 2];
         if f.gameplay_active {
             for (i, u) in ui.iter_mut().enumerate() {
                 let path = a.hand_paths[i];
@@ -589,10 +592,8 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 let stick = read_vec2(session, a.thumbstick, path);
                 stick_active[i] = stick.is_some();
                 let (stick_x, stick_y) = stick.unwrap_or_default();
-                let (click, click_active) = read_bool_active(session, a.thumbstick_click, path);
-                if i == 0 {
-                    left_click_valid = click_active;
-                }
+                let (click, active) = read_bool_active(session, a.thumbstick_click, path);
+                click_active[i] = active;
                 u.stick_click = click;
                 u.trigger = trigger;
                 u.grip = grip;
@@ -632,14 +633,11 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             }
         }
 
-        // The overlay reads the RAW clicks first: L3+R3 takes priority over the cyberware even with the left grip held.
-        cvr_vrui_update_tracking(tracking.cast(), cvr_fingergrip_grip_from_fingers());
-        let right_clicked = ui[1].stick_click;
         let focused = crate::events::session_state() == xr::SessionState::FOCUSED;
         let menu = GetMenuMode() != 0;
-        let captured = cvr_vrui_captures_input() || cvr_vrmenu_captures_buttons();
         let mut owners = CLICKS.lock().unwrap_or_else(|p| p.into_inner());
         let owners = owners.get_or_insert_with(|| ClickOwners {
+            comfort: Default::default(),
             skip_key: Default::default(),
             deferred: Default::default(),
             scanner: Default::default(),
@@ -647,8 +645,60 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             grenade: Default::default(),
             chords: Default::default(),
         });
-        // A pin-type belt prop held: its controller's fresh click is the grenade's (the script side picks the hand).
         let grenade_owner = cvr_input::grenade_stick::GRENADE_STICK_HAND.load(Ordering::Relaxed);
+        // Resolve the physical pair before the overlay can turn it into a menu.
+        // A single tap never takes the grip + stick gadget or a grenade pin.
+        use cvr_body::comfort_skip::{self, Segment};
+        use cvr_input::dialogue::{self, Context};
+        let now = cvr_body::teleport::now_ms();
+        let token = comfort_skip::current();
+        let segment = Segment::from_token(token);
+        let context = dialogue::current(now);
+        let clicks = [ui[0].stick_click, ui[1].stick_click];
+        // The button actions can remain valid when a PICO controller is out
+        // of view. Pose validity is still required for teleport aiming below.
+        let live = f.gameplay_active && f.sync_ok && focused && !menu && !cvr_menu_lobby_world_shown()
+            && !cvr_vrui_captures_input() && !cvr_vrmenu_captures_buttons()
+            && click_active[1]
+            && cvr_settings::lc!(xrXInputHook) != 0
+            && cvr_settings::lc!(xrMovementSpeedMode) == cvr_body::teleport::MODE;
+        // Tier 2 also covers free exploration. Leave L3 + R3 and the normal
+        // grip chords alone until a story action or choice actually owns them.
+        let scene = segment == Segment::Scene && (context != Context::Idle
+            || cvr_body::comfort::route() == cvr_body::comfort::Route::Scripted);
+        let story = live && click_active[0] && (scene || segment == Segment::Passenger) && !cvr_cpp_is_driving();
+        let request = segment == Segment::Passenger || !matches!(context, Context::Choices(_));
+        let free = live && !matches!(context, Context::Choices(_)) && dialogue::crouch_allowed(now)
+            && !core::ptr::read_volatile(&raw const g_isInVehicle) && cvr_input_scanner_vision() != 1
+            && grenade_owner < 0 && !chord.triangle_shift && stick_active[1]
+            && ctrl.left_grip < 0.4 && ctrl.right_grip < 0.4
+            && ctrl.right_thumb_x.abs() < 0.4 && ctrl.right_thumb_y.abs() < 0.4
+            && ctrl.left_thumb_x.abs() < 0.3 && ctrl.left_thumb_y.abs() < 0.3
+            && core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) == 0
+            && core::ptr::read_volatile(&raw const CyberpunkVR_CarryLeft) == 0;
+        let owned = owners.comfort.sample(now, clicks, live, story.then_some(token), request, free);
+        if owned.pair {
+            ui[0].stick_click = false;
+            ui[1].stick_click = false;
+            chord.left_stick_clicked = false;
+        }
+        if owned.pair || owned.right {
+            ctrl.buttons &= !XB_RIGHT_THUMB;
+        }
+        if let Some(id) = owned.request {
+            comfort_skip::request(id);
+            log!("[comfort] both sticks requested a skip in {segment:?}\n");
+        }
+        if owned.crouch {
+            dialogue::signal_crouch(now);
+            log!("[comfort] right stick tap requested a crouch toggle\n");
+        }
+        // A crouch candidate still exposes both real clicks to the normal menu
+        // outside a scene. Adding L3 cancels the candidate before release.
+        cvr_vrui_update_tracking(tracking.cast(), cvr_fingergrip_grip_from_fingers());
+        let right_clicked = ui[1].stick_click && !owned.right;
+        let captured = cvr_vrui_captures_input() || cvr_vrmenu_captures_buttons();
+        // A pin-type belt prop held: its controller's fresh click is the grenade's (the script side picks the hand).
         let grenade_input = f.gameplay_active && f.sync_ok && focused && !menu && !cvr_menu_lobby_world_shown() && !captured;
         let grenade_claim = owners.grenade.update(grenade_owner, grenade_input, chord.left_stick_clicked, right_clicked);
         if grenade_claim == 1 {
@@ -662,7 +712,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let scanner_enabled = core::ptr::read_volatile(&raw const CyberpunkVR_ScannerGesture) != 0
             && f.gameplay_active
             && f.sync_ok
-            && left_click_valid
+            && click_active[0]
             && cvr_settings::lc!(xrXInputHook) != 0
             && !menu
             && !cvr_menu_lobby_world_shown()
@@ -770,12 +820,12 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             chord.left_stick_clicked,
             right_clicked,
             chord.dpad_used,
-            f.gameplay_active && !scanner_claim && grenade_claim < 0,
+            f.gameplay_active && !scanner_claim && grenade_claim < 0 && !story && !owned.pair,
             offhand_weapon,
             |l3, grip, r3, active| cvr_cyberware_chord_update(l3, grip, r3, active),
         );
         // THE DEFERRED L3 (sprint): emitted on a release no other owner used.
-        let overlay_chord = cvr_settings::lc!(xrVrInterface) != 0 && ui[0].stick_click && right_clicked;
+        let overlay_chord = owned.pair || (cvr_settings::lc!(xrVrInterface) != 0 && ui[0].stick_click && ui[1].stick_click);
         if !lh_sticks {
             let other_owner = grenade_claim == 0
                 || scanner_claim
@@ -886,7 +936,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
                 && cvr_input::handedness::trades_sticks(cvr_settings::lc!(xrLeftHandedBindings)));
             // A D-pad chord can consume the entire movement axis, in
             // particular when the sticks are swapped. That zero isn't release.
-            let chord_or_click = ui[hand].stick_click || ui[0].stick_click || chord.dpad_used
+            let chord_or_click = owned.pair || owned.right || ui[hand].stick_click || ui[0].stick_click || chord.dpad_used
                 || chord.triangle_shift || chord.thumbrest_shift;
             // Either thumbstick can commit a move, even when the other is centred.
             let live = finger_input && stick_active == [true; 2] && !chord_or_click && f.pose_valid == [true; 2];

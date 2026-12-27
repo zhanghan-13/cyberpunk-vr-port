@@ -936,6 +936,12 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && (route == cvr_body::comfort::Route::Scripted || cvr_body::comfort::cinematic(tier)
             || g_VRLocomotionState == 9 || bd_active);
     let teleport = player_stick && !scripted && !route.native_controls() && !dialogue.stick;
+    // A playable tier can still set the broad scene gate and return via
+    // the vanilla UI path below. Recheck the game-thread permit on both paths.
+    let tap_crouch = player_stick && route == cvr_body::comfort::Route::Foot && !mounted
+        && !menu_capture && !device_screen && !scanner_active && !ui_popup_open && !dialogue.stick
+        && !in_water && super::xr_calls::session_focused()
+        && cvr_input::dialogue::crouch_tap(cvr_body::teleport::now_ms());
     // A narrative camera can take the vanilla UI early return below. Keep
     // dialogue and skip buttons, but never pass a held aim through as walking.
     let hold_look = scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0;
@@ -995,7 +1001,11 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         m.close_trigger_route();
         m.scanner_latch = false;
-        st.pad.buttons |= vr.buttons | dialogue.pad;
+        let protect_exit = mounted && gameplay_screen && bd_active && !in_braindance && !menu_capture && !ui_popup_open;
+        st.pad.buttons |= cvr_input::dialogue::scene_buttons(vr.buttons, dialogue.pad, protect_exit);
+        if tap_crouch {
+            st.pad.buttons |= RIGHT_THUMB;
+        }
         if !keypad_input && (in_braindance || !bd_active) {
             st.pad.buttons |= grip_shoulders;
         }
@@ -1861,7 +1871,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if want_sprint {
         synth |= LEFT_THUMB;
     }
-    if crouch_pulse {
+    if crouch_pulse || tap_crouch {
         synth |= RIGHT_THUMB;
     }
     if dash_pulse {

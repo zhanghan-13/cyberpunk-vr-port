@@ -380,6 +380,16 @@ pub(in crate::mechanics) fn slide_bone_report() -> String {
         None => format!("slide bone {which}/{bone}: no write (local [0, 0, 0]) rack {:.3}", r.s.frame.slide.rack),
     }
 }
+/// R3 releases a locked slide. Do not lend that same press to crouch.
+pub(super) fn owns_stick_click() -> bool {
+    let Ok(guard) = RELOAD.try_lock() else { return true };
+    guard.as_ref().is_some_and(|r| {
+        let slide = &r.s.frame.slide;
+        slide.locked || slide.grabbed || slide.releasing || slide.release_pending
+            || r.s.frame.mag.pending.is_some() || r.s.press.on
+    })
+}
+
 /// Whether the free hand `side` has the slide of the gun in hand now: its grip previewed in reach, or held.
 pub(in crate::mechanics) fn slide_wants(side: usize) -> bool {
     let guard = RELOAD.lock().unwrap_or_else(|p| p.into_inner());

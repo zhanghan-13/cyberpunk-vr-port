@@ -289,6 +289,7 @@ pub static MOTION_WARNINGS: std::sync::atomic::AtomicBool = std::sync::atomic::A
 pub static TELEPORT_HAND_AIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static TELEPORT_RANGE_M: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(12);
 pub static WORKSPOT_SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static COMPACT_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
 /// must be selected explicitly, so out-of-range values fall back to fixed.
@@ -1101,6 +1102,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 TELEPORT_RANGE_M.store(intValue.clamp(2, 12), std::sync::atomic::Ordering::Relaxed);
                 break 'line;
             }
+            if try_parse_int_key(line, c"xr_comfort_center_hud", &mut intValue) {
+                COMPACT_HUD.store(intValue != 0, std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
             if try_parse_int_key(line, c"xr_comfort_workspot_snap", &mut intValue) {
                 WORKSPOT_SNAP.store(intValue != 0, std::sync::atomic::Ordering::Relaxed);
                 break 'line;
@@ -1415,6 +1420,20 @@ mod migration_tests {
     fn zeroed_values() -> LiveControlsValues {
         // SAFETY: plain numeric fields.
         unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn comfort_hud_toggle_leaves_the_saved_layout_alone() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = zeroed_values();
+        v.xrHudFov = 70.;
+        v.xrHudFollowDeg = 60.;
+        for (line, expected) in [(c"xr_comfort_center_hud=0", false), (c"xr_comfort_center_hud = 1", true)] {
+            // SAFETY: parse a static string without a subsystem.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(COMPACT_HUD.load(Relaxed), expected);
+            assert_eq!((v.xrHudFov, v.xrHudFollowDeg), (70., 60.));
+        }
     }
 
     #[test]

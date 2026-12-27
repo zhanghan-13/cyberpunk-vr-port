@@ -7,6 +7,7 @@ pub mod external_view;
 pub mod frames;
 pub mod history;
 pub mod image_ledger;
+pub mod passenger;
 pub mod pose_ledger;
 pub mod projection;
 pub mod scene_comfort;

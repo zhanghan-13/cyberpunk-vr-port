@@ -123,6 +123,7 @@ static STATE: Mutex<State> = Mutex::new(State { placer: Placer::new(), main_size
 
 fn settings() -> place::Settings {
     place::Settings {
+        compact: lc!(xrMovementSpeedMode) == cvr_body::teleport::MODE && cvr_settings::live_controls::COMPACT_HUD.load(Relaxed),
         follow_mode: lc!(xrHudFollowMode),
         stereo_depth: lc!(xrHudStereoDepth) != 0,
         follow_deg: lc!(xrHudFollowDeg),

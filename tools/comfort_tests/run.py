@@ -21,13 +21,13 @@ def check_wiring():
                 raise ValueError(f"{path} unexpectedly references {name}")
     locale = json.loads((CRATES / "cvr-ffi/src/mechanics/menu_locale.json").read_text(encoding="utf-8"))
     panels = (CRATES / "cvr-render/src/overlay_panels.rs").read_text(encoding="utf-8")
-    for key in ("Hold Menu to skip", "Snap view when sitting or standing up", "Warn about continuous motion", "Skip current section", "Fast travel near my map pin",
+    for key in ("Keep HUD and prompts in view", "Request ride skip", "Hold Menu to skip", "Snap view when sitting or standing up", "Warn about continuous motion", "Skip current section", "Fast travel near my map pin",
                 "Teleport aim", "Point with controller", "Pointer range limit", "Seated eye height offset", "Reset eye height offset"):
         if key not in panels or sum(key in json.dumps(table) for table in locale.values()) < 2:
             raise ValueError(f"Missing control or translation: {key}")
     parser = (CRATES / "cvr-settings/src/live_controls.rs").read_text(encoding="utf-8")
     writer = (CRATES / "cvr-render/src/live_controls_ui.rs").read_text(encoding="utf-8")
-    for key in ("xr_teleport_hand_aim", "xr_teleport_range_m", "xr_head_offset_z", "xr_comfort_workspot_snap"):
+    for key in ("xr_teleport_hand_aim", "xr_teleport_range_m", "xr_head_offset_z", "xr_comfort_workspot_snap", "xr_comfort_center_hud"):
         if key not in parser or key + "=" not in writer:
             raise ValueError(f"Missing setting: {key}")
     skip = (CRATES / "cvr-ffi/src/mechanics/comfort_skip.rs").read_text(encoding="utf-8")
@@ -54,6 +54,9 @@ def check_input(path):
             raise ValueError(f"{action} does not use the expected pad button {button}")
         if contexts.find(f".//acceptedEvents[@action='{action}']/event[@name='BUTTON_PRESSED']") is None:
             raise ValueError(f"{action} does not accept a button press")
+    if bindings.find(".//mapping[@name='ToggleCrouch_Button_Alternative']/button[@id='IK_Pad_RightThumb']") is None:
+        raise ValueError("Expected RightThumb for the Alternative controller scheme")
+    print("Checked Alternative controller crouch binding", flush=True)
     print("Verified four dialogue and fast-forward actions against the installed input files", flush=True)
 
 

@@ -53,6 +53,122 @@ pub fn for_hubs(
 }
 
 static CURRENT: AtomicU64 = AtomicU64::new(0);
+static CROUCH_UNTIL: AtomicU64 = AtomicU64::new(0);
+static TAP_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Game thread permission, renewed only while the player is free to crouch.
+pub fn publish_crouch(allowed: bool, now: u64) {
+    CROUCH_UNTIL.store(if allowed { now + 200 } else { 0 }, Ordering::Release);
+    if !allowed {
+        TAP_UNTIL.store(0, Ordering::Release);
+    }
+}
+
+pub fn crouch_allowed(now: u64) -> bool {
+    now < CROUCH_UNTIL.load(Ordering::Acquire)
+}
+
+/// Match the short native R3 pulse used by the stick-down gesture. Separate
+/// storage keeps this press out of the weapon's reload and melee click paths.
+pub fn crouch_tap(now: u64) -> bool {
+    now < TAP_UNTIL.load(Ordering::Acquire) && crouch_allowed(now)
+}
+
+pub fn signal_crouch(now: u64) {
+    if crouch_allowed(now) {
+        TAP_UNTIL.store(now + 90, Ordering::Release);
+    }
+}
+
+/// A normal mounted scene may take the vanilla UI path. Preserve native X
+/// interactions and dialogue pulses without reintroducing ExitVehicle on B.
+pub fn scene_buttons(buttons: u16, dialogue_pad: u16, protect_exit: bool) -> u16 {
+    (if protect_exit { buttons & !B } else { buttons }) | dialogue_pad
+}
+
+#[derive(Default)]
+pub struct StickClicks {
+    ready: bool,
+    pending: Option<(u64, u64)>,
+    pair: bool,
+    right: bool,
+    tapped_at: Option<u64>,
+    last: u64,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Clicks {
+    pub pair: bool,
+    pub right: bool,
+    pub request: Option<u64>,
+    pub crouch: bool,
+}
+
+impl StickClicks {
+    /// Physical buttons, before the overlay, D-pad and grip chords. A request
+    /// belongs to the segment in which the first stick went down. A single
+    /// R3 tap is decided on release, so L3 joining it can never also crouch.
+    pub fn sample(
+        &mut self,
+        now: u64,
+        down: [bool; 2],
+        live: bool,
+        scene: Option<u64>,
+        allow_skip: bool,
+        can_crouch: bool,
+    ) -> Clicks {
+        let [left, right] = down;
+        let current = live && now.saturating_sub(self.last) <= 180;
+        self.last = now;
+        if !current {
+            self.ready = false;
+            self.tapped_at = None;
+            self.pending = None;
+        }
+        if !left && !right {
+            let crouch = can_crouch
+                && self
+                    .tapped_at
+                    .is_some_and(|at| now.saturating_sub(at) <= 400);
+            self.ready = live;
+            self.pair = false;
+            self.right = false;
+            self.tapped_at = None;
+            self.pending = None;
+            return Clicks {
+                crouch,
+                ..Default::default()
+            };
+        }
+        if self.ready {
+            self.ready = false;
+            self.pending = scene.filter(|_| allow_skip).map(|id| (id, now));
+            if right && !left && can_crouch {
+                self.right = true;
+                self.tapped_at = Some(now);
+            }
+        }
+        if !can_crouch || left {
+            self.tapped_at = None;
+        }
+        // A stick already held for the D-pad or another command cannot
+        // complete a skip later, even if tracking kept updating normally.
+        self.pending = self.pending.filter(|&(id, start)| {
+            allow_skip && scene == Some(id) && now.saturating_sub(start) <= 300
+        });
+        let mut request = None;
+        if left && right && scene.is_some() && !self.pair {
+            self.pair = true;
+            request = self.pending.take().map(|(id, _)| id);
+        }
+        Clicks {
+            pair: self.pair,
+            right: self.right,
+            request,
+            crouch: false,
+        }
+    }
+}
 
 pub fn publish(context: Context, now: u64) {
     let key = match context {
@@ -160,6 +276,125 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{Context::*, *};
+
+    #[test]
+    fn mounted_scene_suppresses_only_exit_and_preserves_native_dialogue() {
+        let y = 0x8000;
+        assert_eq!(scene_buttons(B, 0, true), 0);
+        assert_eq!(scene_buttons(A | X | B | y, LEFT, true), A | X | y | LEFT);
+        assert_eq!(scene_buttons(B, X, true), X);
+        assert_eq!(scene_buttons(B, DOWN, false), B | DOWN);
+    }
+
+    #[test]
+    fn one_long_held_stick_is_not_a_skip_chord() {
+        for first in [[true, false], [false, true]] {
+            for (delay, expected) in [(300, Some(11)), (301, None)] {
+                let mut s = StickClicks::default();
+                let mut press = |t, buttons| s.sample(t, buttons, true, Some(11), true, true);
+                press(0, [false; 2]);
+                press(10, first);
+                press(160, first);
+                let both = press(10 + delay, [true; 2]);
+                assert_eq!(both.request, expected);
+                assert!(both.pair);
+                assert!(!press(325, [false; 2]).crouch);
+            }
+        }
+    }
+
+    #[test]
+    fn crouch_is_one_release_tap_only_in_uninterrupted_free_movement() {
+        let mut s = StickClicks::default();
+        let mut step = |now, right, free| s.sample(now, [false, right], true, None, false, free);
+        assert!(!step(0, true, true).right); // held on entry
+        assert!(!step(10, false, true).crouch);
+        assert!(step(20, true, true).right);
+        assert!(step(115, false, true).crouch);
+        assert!(!step(116, false, true).crouch);
+        assert!(!step(120, true, false).right); // grip or scanner already owns it
+        assert!(!step(135, false, true).crouch);
+        assert!(step(155, true, true).right);
+        assert!(step(185, true, false).right); // a menu opened while held
+        assert!(!step(220, false, true).crouch);
+        for now in [250, 400, 550, 685] {
+            assert!(step(now, true, true).right);
+        }
+        assert!(!step(690, false, true).crouch);
+        step(710, true, true);
+        assert!(!step(1000, false, true).crouch); // stalled input
+    }
+
+    #[test]
+    fn playable_quest_tier_allows_a_solo_crouch_but_a_pair_only_skips() {
+        let mut s = StickClicks::default();
+        let mut step = |t, buttons| s.sample(t, buttons, true, Some(11), true, true);
+        step(0, [false; 2]);
+        assert!(step(10, [false, true]).right);
+        assert!(step(75, [false; 2]).crouch);
+        step(150, [false, true]);
+        assert_eq!(step(165, [true; 2]).request, Some(11));
+        assert!(!step(200, [false; 2]).crouch);
+    }
+
+    #[test]
+    fn both_sticks_still_open_the_normal_menu_without_crouching() {
+        let mut s = StickClicks::default();
+        s.sample(0, [false; 2], true, None, false, true);
+        s.sample(10, [false, true], true, None, false, true);
+        let both = s.sample(30, [true; 2], true, None, false, true);
+        assert!(!both.pair && both.request.is_none());
+        assert!(
+            !s.sample(40, [false, true], false, None, false, false)
+                .crouch
+        );
+        assert!(!s.sample(50, [false; 2], true, None, false, true).crouch);
+    }
+
+    #[test]
+    fn pair_requests_once_in_a_permitted_segment_and_owns_both_releases() {
+        for first in [[true, false], [false, true], [true, true]] {
+            let mut s = StickClicks::default();
+            s.sample(0, [false; 2], true, Some(9), true, false);
+            let a = s.sample(10, first, true, Some(9), true, false);
+            let b = s.sample(40, [true; 2], true, Some(9), true, false);
+            assert_eq!(a.request.xor(b.request), Some(9));
+            assert!(b.pair);
+            for buttons in [[true, true], [false, true], [true, true], [true, false]] {
+                let out = s.sample(60, buttons, true, Some(10), true, false);
+                assert!(out.pair && out.request.is_none() && !out.crouch);
+            }
+            assert_eq!(
+                s.sample(70, [false; 2], true, None, false, true),
+                Clicks::default()
+            );
+        }
+    }
+
+    #[test]
+    fn a_pair_cannot_outlive_a_choice_or_tracking_change() {
+        for (first, live, permitted) in [(1, true, false), (2, true, true), (1, false, true)] {
+            let mut s = StickClicks::default();
+            s.sample(0, [false; 2], true, Some(first), true, false);
+            s.sample(10, [true, false], live, Some(first), permitted, false);
+            let out = s.sample(45, [true; 2], true, Some(1), true, false);
+            assert!(out.pair && out.request.is_none());
+        }
+    }
+
+    #[test]
+    fn crouch_permission_and_press_expire_separately() {
+        publish_crouch(true, 200);
+        signal_crouch(220);
+        assert!(crouch_tap(309));
+        assert!(!crouch_tap(310));
+        signal_crouch(390);
+        assert!(!crouch_tap(400));
+        publish_crouch(false, 410);
+        publish_crouch(true, 420);
+        assert!(!crouch_tap(421));
+        publish_crouch(false, 430);
+    }
 
     #[test]
     fn first_focus_works_with_one_list_but_ambiguous_dialogues_do_not_skip_or_choose() {

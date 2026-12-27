@@ -6,7 +6,7 @@ use crate::script_call::Value;
 use cvr_body::comfort::{self, Motion, Route, Router};
 use cvr_body::teleport::{self, blink, Action, Gesture, Kind, Stick};
 use cvr_body::teleport_aim;
-use cvr_body::teleport_ground::{assisted_landing, jump_landing, landing};
+use cvr_body::teleport_ground::{assisted_landing_result, jump_landing, landing, LandingFailure};
 use cvr_render::cpp_services as live;
 use cvr_render::teleport_marker::{set_teleport_arc, set_teleport_marker};
 use cvr_rig::teleport_pointer::current as teleport_pointer;
@@ -29,6 +29,9 @@ struct State {
     player: usize,
     preview: Option<Preview>,
     aim: teleport_aim::AimFilter,
+    rejected: Option<(LandingFailure, u64)>,
+    next_hint: u64,
+    confirmed_by_touch: bool,
     router: Router,
     water_check: Option<(u64, bool)>,
     workspot: Option<bool>,
@@ -41,6 +44,7 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 pub(super) fn reset() {
+    crate::player_camera_state::clear_passenger_seat();
     workspot_camera::publish(None);
     super::dialogue_input::reset();
     cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
@@ -105,6 +109,7 @@ fn camera_context(player: &Handle, motion: Motion) -> Option<bool> {
 
 fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     if player.is_null() || live::cvr_cpp_lobby_world_shown() {
+        crate::player_camera_state::clear_passenger_seat();
         workspot_camera::publish(None);
         state.workspot = None;
         super::dialogue_input::reset();
@@ -266,20 +271,12 @@ fn scene_rays() -> Option<impl FnMut(Point, Point, bool) -> Result<Option<Point>
     })
 }
 
-fn probe(
-    from: Point,
-    delta: Stick,
-    kind: Kind,
-    preview: bool,
-    rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
-) -> Option<Point> {
+fn probe(from: Point, delta: Stick, kind: Kind, rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>) -> Option<Point> {
     if let Kind::Swim { vertical, dive, .. } = kind {
         return cvr_body::teleport_water::landing(from, delta, dive, vertical, super::teleport_water::water_level, rays);
     }
     if kind == Kind::Jump {
         jump_landing(from, delta, rays)
-    } else if preview && matches!(kind, Kind::Point { .. } | Kind::Walk) {
-        assisted_landing(from, delta, rays)
     } else {
         landing(from, delta, rays)
     }
@@ -296,7 +293,7 @@ fn commit(player: &Handle, preview: Preview, epoch: u64) -> Option<()> {
     if let Kind::Point { side } = kind {
         teleport_pointer(side)?;
     }
-    let at = probe(from, delta, kind, false, scene_rays()?)?;
+    let at = probe(from, delta, kind, scene_rays()?)?;
     if !teleport::same_landing(start, from, dest, at) {
         return None;
     }
@@ -366,19 +363,73 @@ pub(super) fn status() -> String {
     format!("comfort {info}")
 }
 
+fn explain_rejection(reason: LandingFailure) -> (&'static str, &'static str) {
+    match reason {
+        LandingFailure::Range => ("落点太近或超出范围，请调整距离。", "Adjust the distance."),
+        LandingFailure::Ground => ("脚下缺少支撑，请往平台里面指。", "Aim farther inside the platform."),
+        LandingFailure::Slope => (
+            "高差过大。越过低障碍可按住 A 再推左杆。",
+            "Too steep. Hold Jump and move the stick for a short vault.",
+        ),
+        LandingFailure::Blocked => ("路线被挡住了，请稍微换个方向。", "Path blocked. Aim a little to the side."),
+        LandingFailure::Clearance => ("落点站立空间不足，请换到宽一点的位置。", "Not enough room to stand."),
+        LandingFailure::Query | LandingFailure::Budget => {
+            ("无法确认落点，请试近一点的位置。", "Could not verify landing. Try a closer point.")
+        }
+    }
+}
+
+impl State {
+    fn walking_target(
+        &mut self,
+        start: Point,
+        delta: Stick,
+        now: u64,
+        rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+    ) -> Option<Point> {
+        match assisted_landing_result(start, delta, rays) {
+            Ok(hit) => {
+                self.rejected = None;
+                Some(hit)
+            }
+            Err(reason) => {
+                self.aim.rejected();
+                let since = self.rejected.filter(|(r, _)| *r == reason).map_or(now, |(_, since)| since);
+                self.rejected = Some((reason, since));
+                // Do not interrupt aiming for a momentary red frame.
+                if now >= since + 420 && now >= self.next_hint {
+                    self.next_hint = now + 4500;
+                    cvr_host::log!("[comfort] landing rejected {reason:?} requested={:.2}m\n", delta[0].hypot(delta[1]));
+                    if cvr_settings::live_controls::MOTION_WARNINGS.load(std::sync::atomic::Ordering::Relaxed) {
+                        let (zh, en) = explain_rejection(reason);
+                        super::scanner_hud::say(if super::menu_data::language().starts_with("zh") { zh } else { en });
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
 /// None hides the marker. An invalid target still gets a red preview.
-fn preview(player: &Handle, stick: Stick, kind: Kind, aim: &mut teleport_aim::AimFilter, now: u64) -> Option<(Preview, bool)> {
+fn preview(player: &Handle, stick: Stick, kind: Kind, state: &mut State, now: u64) -> Option<(Preview, bool)> {
     let (start, forward) = origin(player, kind)?;
     let mut rays = scene_rays()?;
     // SAFETY: read the current character's live heading on the gameplay thread.
     let yaw = cvr_xr::tracking::cvr_xr_hmd_yaw_rel_to_body() - unsafe { body_heading::cvr_body_heading_offset() };
     if let Kind::Point { side } = kind {
         let (hand, direction) = teleport_pointer(side)?;
-        let (hand, direction) = aim.ray(now, hand, direction);
+        let (hand, direction) = state.aim.ray(now, hand, direction);
         let range = cvr_settings::live_controls::TELEPORT_RANGE_M.load(std::sync::atomic::Ordering::Relaxed);
         let arc = teleport_aim::trace(start, hand, direction, range as f32, |a, b| rays(a, b, true))?;
-        let delta = aim.request(now, [arc.target[0] - start[0], arc.target[1] - start[1]]);
-        let hit = probe(start, delta, kind, true, rays);
+        let delta = state.aim.request(now, [arc.target[0] - start[0], arc.target[1] - start[1]]);
+        let hit = state.walking_target(start, delta, now, rays);
+        if hit.is_some() && !state.confirmed_by_touch {
+            // SAFETY: queue one low-priority pulse on the actual pointing
+            // hand. The common queue honours the user's haptics setting.
+            unsafe { cvr_rig::vrik::haptics::pulse(side as i32, 0.18, 22) };
+            state.confirmed_by_touch = true;
+        }
         let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
         let actual = [dest[0] - start[0], dest[1] - start[1]];
         let cue = teleport_aim::cue(actual, forward, yaw);
@@ -393,9 +444,14 @@ fn preview(player: &Handle, stick: Stick, kind: Kind, aim: &mut teleport_aim::Ai
             hit.is_some(),
         ));
     }
-    *aim = Default::default();
+    state.aim = Default::default();
     let delta = kind.delta(stick, forward, yaw)?;
-    let hit = probe(start, delta, kind, true, rays);
+    let hit = if kind == Kind::Walk {
+        state.walking_target(start, delta, now, rays)
+    } else {
+        state.rejected = None;
+        probe(start, delta, kind, rays)
+    };
     let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
     let [x, y] = stick;
     let cue = match kind {
@@ -442,7 +498,9 @@ pub(super) fn tick() {
     let input = teleport::read_input();
     let lost_hand = matches!(state.preview, Some(Preview { kind: Kind::Point { side }, .. }) if teleport_pointer(side).is_none());
     if !next.can_aim() || state.skip.dialogue || state.workspot == Some(true) || input.stick.is_none() || !tracking_live() || lost_hand {
+        state.confirmed_by_touch = false;
         state.aim = Default::default();
+        state.rejected = None;
         state.gesture = Gesture::default();
         state.preview = None;
         set_teleport_marker(None);
@@ -453,7 +511,9 @@ pub(super) fn tick() {
     let covered = blink().covered(now);
     match state.gesture.advance(now, input, covered) {
         Action::Hide => {
+            state.confirmed_by_touch = false;
             state.aim = Default::default();
+            state.rejected = None;
             if state.preview.is_some() {
                 blink().cancel();
             }
@@ -461,10 +521,11 @@ pub(super) fn tick() {
             set_teleport_marker(None);
         }
         Action::Preview(stick) => {
-            state.preview = match preview(&player, stick, input.kind, &mut state.aim, now) {
+            state.preview = match preview(&player, stick, input.kind, &mut state, now) {
                 Some((p, valid)) => valid.then_some(p),
                 None => {
                     state.aim = Default::default();
+                    state.rejected = None;
                     set_teleport_marker(None);
                     None
                 }
@@ -472,7 +533,9 @@ pub(super) fn tick() {
         }
         Action::Keep => {}
         Action::CloseEyes => {
+            state.confirmed_by_touch = false;
             state.aim = Default::default();
+            state.rejected = None;
             set_teleport_marker(None);
             if state.preview.is_some() {
                 blink().close(now);

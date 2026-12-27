@@ -1412,8 +1412,14 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         anchor.tracking_yaw
                     };
                     let tp = translation_pose.pos;
+                    let relative = if g_isInVehicle && !bd_active && !cvr_cpp_device_cam_active() {
+                        super::passenger_camera::place(cvr_camera::passenger::View::FirstPerson, &translation_pose, consumed)
+                    } else {
+                        None
+                    };
+                    let [x, y, z] = relative.unwrap_or([tp[0] - consumed.x, tp[1], tp[2] + consumed.y]);
                     let delta = compose_view_translation(
-                        av((tp[0] - consumed.x) * sc, (-tp[2] - consumed.y) * sc, tp[1] * sc),
+                        av(x * sc, -z * sc, y * sc),
                         &anchor,
                         tracking_yaw,
                         cvr_camera_body_anchor_yaw(anchor.model_yaw),

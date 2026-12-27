@@ -20,6 +20,8 @@ pub(super) struct State {
     next_choice_hint: u64,
     next_permission_check: u64,
     native_skip: bool,
+    ride: comfort_ride::Offer,
+    next_ride_check: u64,
     token: u64,
     since: u64,
     announced: bool,
@@ -43,10 +45,24 @@ fn warning() {
     );
 }
 
-fn ride_hint() {
+fn ride_hint(offer: comfort_ride::Offer) {
+    if offer.direct() {
+        say(
+            "可跳过行驶。请同时按下左右摇杆，或点「请求跳过乘车」。",
+            "Skip Ride available. Click both sticks together or use Request ride skip.",
+        );
+    } else {
+        say(
+            "请在游戏中选中「跳过行驶阶段」并按提示确认。不会自动下车。",
+            "Select Skip Ride and use the game's confirmation prompt. No automatic exit.",
+        );
+    }
+}
+
+fn no_ride_skip() {
     say(
-        "请选择游戏里的「跳过行驶阶段」。乘车可能会晕。",
-        "Choose Skip Ride in the game. The ride may cause discomfort.",
+        "当前未检测到可跳过的行驶阶段。可短按菜单键暂停。",
+        "No ride skip detected yet. Tap Menu to pause.",
     );
 }
 
@@ -68,24 +84,31 @@ fn active(si: &Handle, mode: i32) -> Option<bool> {
 // These are the actual interaction and dialogue choice lists. Do not send
 // any generic confirm/exit action, even when only one choice is visible.
 fn choices_clear(player: &Handle) -> bool {
-    if !matches!(boards::hub_choices_cached(player), Ok(Ok(None | Some(0)))) {
-        return false;
-    }
     let checked = || -> Option<bool> {
-        let defs = boards::defs().ok()?;
-        let def = boards::definition(&defs, "UIInteractions").ok()?;
-        let bb = boards::system_board(def).ok()?;
+        let bb = boards::ui_interactions_board(player).ok()?;
         if bb.is_null() {
             return None;
         }
-        let f = boards::field(def, "DialogChoiceHubs").ok()?;
-        let v = rt::call(&bb, "GetVariant", &[A::P(f.cast_const())])?;
+        let read = |name| {
+            let field = boards::cached_field("UIInteractions", name).ok()?;
+            rt::call(&bb, "GetVariant", &[A::P(field.cast_const())])
+        };
+        // The UI keeps old arrays after dismissing a prompt. Only live
+        // items can block skipping. Fail closed on unknown fields.
+        let interaction = read("InteractionChoiceHub")?;
+        if let Some(hub) = menu_rt::variant_inner(&interaction) {
+            if hub.f("active")?.bool() && hub.f("choices")?.len() != 0 {
+                return Some(false);
+            }
+        }
+        let v = read("DialogChoiceHubs")?;
         let Some(inner) = menu_rt::variant_inner(&v) else {
             return Some(true);
         };
         let list = inner.f("choiceHubs")?;
         for i in 0..list.len() {
-            if list.at(i)?.f("choices")?.len() != 0 {
+            let hub = list.at(i)?;
+            if hub.f("activityState")?.num()? != 0. && hub.f("choices")?.len() != 0 {
                 return Some(false);
             }
         }
@@ -105,10 +128,10 @@ fn can_forward(player: &Handle, segment: Segment, tier: i32) -> bool {
     {
         return false;
     }
-    // A staged on-foot scene can allow fast-forward before its HUD prompt.
-    // In a vehicle require the game's actual permission hint as well.
+    // The on-screen hint can disappear in a scripted car even while the
+    // engine allows skipping a line. Never substitute this for a ride choice.
     let hint = vr_perks::has_status_effect(player, "GameplayRestriction.FastForwardHintActive");
-    if !hint && !(segment == Segment::Scene && matches!(tier, 2..=4)) {
+    if !hint && !matches!(tier, 2..=4) {
         return false;
     }
     let si = interface();
@@ -154,6 +177,8 @@ impl State {
         super::dialogue_input::reset();
         self.dialogue = false;
         self.native_skip = false;
+        self.ride = comfort_ride::Offer::Absent;
+        self.next_ride_check = 0;
         self.next_permission_check = 0;
         self.stop_request();
     }
@@ -205,8 +230,20 @@ impl State {
     }
 
     fn announce(&mut self, player: &Handle, segment: Segment, tier: i32) {
-        if segment == Segment::Passenger && comfort_ride::has_ride_prompt(player) {
-            ride_hint();
+        if segment == Segment::Passenger {
+            if self.ride != comfort_ride::Offer::Absent {
+                ride_hint(self.ride);
+            } else if self.native_skip {
+                say(
+                    "乘车中可按 B 快进台词。出现「跳过行驶阶段」后，按提示跳过车程。",
+                    "Press B to skip a line. Skip Ride is a separate prompt.",
+                );
+            } else {
+                say(
+                    "同时按下左右摇杆请求跳过乘车。暂不可跳过时可短按菜单键暂停。",
+                    "Click both sticks to request a ride skip. Tap Menu to pause.",
+                );
+            }
         } else if segment == Segment::Driver {
             say(
                 "驾驶可能会晕。可先停车下车，标点后用快旅代替驾驶。",
@@ -215,8 +252,8 @@ impl State {
         } else if self.native_skip || can_forward(player, segment, tier) {
             if SKIP_HOLD.load(Relaxed) {
                 say(
-                    "这段可能会晕。按 B 请求跳过，或长按手柄菜单键 0.6 秒。",
-                    "Motion may cause discomfort. Press B to skip or hold Menu for 0.6 s.",
+                    "这段可能会晕。按 B 或同时按下左右摇杆请求跳过。",
+                    "Motion may cause discomfort. Press B or both sticks to skip.",
                 );
             } else {
                 say(
@@ -249,7 +286,27 @@ impl State {
             && live::cvr_cpp_ui_popup_open() == 0
             && boards::in_menu_cached(player).ok() == Some(Some(false))
             && super::game_paused() == Ok(false);
-        if !live_input || !matches!(segment, Segment::Scene | Segment::Passenger) || self.fast_forward.is_some() {
+        let passenger = if live_input {
+            crate::player_camera_state::passenger_seat(player)
+        } else {
+            crate::player_camera_state::clear_passenger_seat();
+            false
+        };
+        let riding = passenger && segment == Segment::Passenger;
+        let previous_ride = self.ride;
+        if !riding {
+            self.ride = comfort_ride::Offer::Absent;
+            self.next_ride_check = 0;
+        } else if now >= self.next_ride_check {
+            self.ride = comfort_ride::observe(player);
+            self.next_ride_check = now + 100;
+        }
+        let new_offer = self.ride != previous_ride && self.ride != comfort_ride::Offer::Absent;
+        if !live_input
+            || !matches!(segment, Segment::Scene | Segment::Passenger)
+            || (segment == Segment::Passenger && (!riding || self.ride != comfort_ride::Offer::Absent))
+            || self.fast_forward.is_some()
+        {
             self.native_skip = false;
             self.next_permission_check = 0;
         } else if now >= self.next_permission_check || Segment::from_token(self.token) != segment {
@@ -260,19 +317,80 @@ impl State {
                 && (prompt || (self.native_skip && active(&interface(), 0) == Some(true)) || can_forward(player, segment, tier));
         }
         let choosing = super::dialogue_input::update(player, live_input, self.native_skip);
+        let crouch = live_input
+            && !choosing
+            && route == Route::Foot
+            && !motion.vehicle
+            && !motion.scene
+            && !motion.traversal
+            && !motion.elevator
+            && tier < 3
+            && matches!(motion.loco, 0 | 1)
+            && matches!(motion.detailed, 0..=3)
+            && !super::reload::owns_stick_click()
+            && !super::reload_frame::game_reloading();
+        cvr_input::dialogue::publish_crouch(crouch, now);
         if self.dialogue != choosing {
             cvr_host::log!("[comfort] dialogue choices={choosing} tier={tier}\n");
         }
         // A reply can appear on foot at tier 1. It always takes precedence
         // over teleport, map travel and any outstanding skip request.
-        let token = input::publish(if choosing { Segment::Scene } else { segment });
+        let token = input::publish(if choosing && segment != Segment::Passenger {
+            Segment::Scene
+        } else {
+            segment
+        });
         if token != self.token {
             self.stop_request();
             self.token = token;
             self.since = now;
             self.announced = false;
         }
+        if segment == Segment::Passenger {
+            use input::RideStatus;
+            let status = if self.ride.direct() {
+                RideStatus::Ready
+            } else if self.ride == comfort_ride::Offer::Manual {
+                RideStatus::Manual
+            } else if choosing {
+                RideStatus::Reply
+            } else if self.native_skip {
+                RideStatus::Dialogue
+            } else {
+                RideStatus::Waiting
+            };
+            input::publish_ride(token, status);
+        }
         let request = input::take(token, now);
+        // A ride choice may itself be displayed as a dialogue. Give an
+        // explicit passenger request a chance before the generic choice guard.
+        if riding && (new_offer || request) {
+            let offer = if request { comfort_ride::observe(player) } else { self.ride };
+            if offer != comfort_ride::Offer::Absent {
+                self.stop_request();
+                if request && self.last_request.is_none_or(|at| now >= at + 400) {
+                    self.last_request = Some(now);
+                    let accepted = offer == previous_ride
+                        && offer.direct()
+                        && !live::cvr_cpp_is_driving()
+                        && !super::teleport::external_camera()
+                        && m::<bool>(player, "IsInCombat", &[]) == Ok(false)
+                        && m::<bool>(player, "IsDead", &[]) == Ok(false)
+                        && comfort_ride::request(player, offer);
+                    if accepted {
+                        say("已向游戏提交跳过行驶请求。", "Ride skip requested.");
+                    } else {
+                        ride_hint(comfort_ride::Offer::Manual);
+                    }
+                } else if new_offer {
+                    ride_hint(offer);
+                }
+                self.ride = offer;
+                self.dialogue = choosing;
+                self.announced = true;
+                return;
+            }
+        }
         if choosing {
             if !self.dialogue || self.fast_forward.is_some() || self.trip.is_some() {
                 self.stop_request();
@@ -280,8 +398,15 @@ impl State {
                 cvr_body::teleport::blink().cancel();
             }
             if request || (!self.dialogue && now >= self.next_choice_hint) {
-                choice_hint();
-                self.next_choice_hint = now + 6000;
+                if request && segment == Segment::Passenger {
+                    say(
+                        "请先用左杆选择回答，回中按 A 或 X 确认。需要休息可短按菜单键暂停。",
+                        "Choose a reply before trying to skip the ride. Tap Menu to pause.",
+                    );
+                } else {
+                    choice_hint();
+                }
+                self.next_choice_hint = now + 45000;
             }
             self.dialogue = true;
             return;
@@ -289,7 +414,8 @@ impl State {
         if self.dialogue {
             self.dialogue = false;
             self.since = now;
-            self.announced = false;
+            // Don't interrupt each answer with a new travel warning.
+            self.announced = segment == Segment::Passenger;
             self.next_permission_check = 0;
             // A held Menu gesture from the choice must not skip the reply.
             input::publish(Segment::None);
@@ -335,7 +461,7 @@ impl State {
                 && boards::in_menu_cached(player).ok() == Some(Some(false))
             {
                 self.announced = true;
-                self.next_warning = now + 5000;
+                self.next_warning = now + 20000;
                 self.announce(player, segment, tier);
             }
             return;
@@ -359,7 +485,16 @@ impl State {
         match segment {
             Segment::Travel => self.confirm_trip(player, now),
             Segment::Driver => self.announce(player, segment, tier),
-            Segment::Passenger if comfort_ride::has_ride_prompt(player) => ride_hint(),
+            Segment::Passenger => {
+                if riding && self.native_skip {
+                    say(
+                        "暂时不能跳过整段车程。按 B 只快进台词，短按菜单键可暂停。",
+                        "No ride skip yet. B skips dialogue only. Tap Menu to pause.",
+                    );
+                } else {
+                    no_ride_skip();
+                }
+            }
             _ if can_forward(player, segment, tier) => {
                 let si = interface();
                 if m::<()>(&si, "FastForwardingActivate", &[Value::Int32(0)]).is_ok() {

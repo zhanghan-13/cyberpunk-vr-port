@@ -2947,6 +2947,12 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
                 st.xrHeadOffsetZ = 0.;
                 changed = true;
             }
+            let mut compact = cvr_settings::live_controls::COMPACT_HUD.load(Relaxed);
+            if ui::checkbox(c"Keep HUD and prompts in view", &mut compact) {
+                cvr_settings::live_controls::COMPACT_HUD.store(compact, Relaxed);
+                changed = true;
+            }
+            ui::tooltip(c"Centre the HUD and dialogue on the headset. Keep the corners closer without changing the game's camera or your saved layout.");
             let mut workspot = WORKSPOT_SNAP.load(Relaxed);
             if ui::checkbox(c"Snap view when sitting or standing up", &mut workspot) {
                 WORKSPOT_SNAP.store(workspot, Relaxed);
@@ -2967,12 +2973,29 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             let token = comfort_skip::current();
             let segment = Segment::from_token(token);
             ui::begin_disabled(segment == Segment::None);
-            let label = if segment == Segment::Travel { c"Fast travel near my map pin" } else { c"Skip current section" };
+            let label = match segment {
+                Segment::Travel => c"Fast travel near my map pin",
+                Segment::Passenger => c"Request ride skip",
+                _ => c"Skip current section",
+            };
             if ui::button(label) {
                 comfort_skip::request(token);
             }
             ui::end_disabled();
-            ui::tooltip(c"On foot, set a custom pin. Request twice within 8 s to travel to a nearby unlocked station. Leave the vehicle first.");
+            if segment == Segment::Passenger {
+                ui::tooltip(c"Press both sticks together to request a ride skip. If only dialogue can be skipped, use B. Never chooses a reply or exits the car.");
+                use comfort_skip::RideStatus;
+                let description = match comfort_skip::ride_status(token) {
+                    RideStatus::Ready => c"Skip Ride available. Press both sticks together.",
+                    RideStatus::Manual => c"Select Skip Ride in the game and follow the confirmation prompt.",
+                    RideStatus::Reply => c"Choose a reply first. Move the stick, release, then press A or X.",
+                    RideStatus::Dialogue => c"B skips a line. No ride skip detected yet.",
+                    RideStatus::Waiting => c"No ride skip detected yet. Tap Menu to pause.",
+                };
+                ui::text_wrapped(description, &[]);
+            } else {
+                ui::tooltip(c"On foot, set a custom pin. Request twice within 8 s to travel to a nearby unlocked station. Leave the vehicle first.");
+            }
         }
         ui::begin_disabled(st.xrMovementSpeedMode == 2);
         let mut move_source = st.xrMovementSource;
@@ -3112,9 +3135,11 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         changed |= slider_int_clamped(c"Scope lens stabilization", &mut st.scopeStabilize, 0, 100);
         ui::tooltip(c"Magnifying scope lenses while moving: share of stabilised image (percent). Higher reduces flicker on lights and grates but softens slightly. 0 = off.");
         changed |= checkbox_int(c"Open the VR menu with a grip swipe", &mut st.xrMenuGesture);
-        ui::tooltip(
-            c"Hold right grip and sweep straight down to open or close the VR menu.\nOff: only L3 + R3 (both sticks pressed) opens it. Ignored while holding a wheel, ladder, or item.",
-        );
+        if st.xrMovementSpeedMode == 2 {
+            ui::tooltip(c"Hold right grip and sweep down for the VR menu. During rides and story prompts both clicks are reserved for skip. In free movement tap R3 to crouch.");
+        } else {
+            ui::tooltip(c"Hold right grip and sweep straight down to open or close the VR menu.\nOff: only L3 + R3 (both sticks pressed) opens it. Ignored while holding a wheel, ladder, or item.");
+        }
         changed |= checkbox_int(c"VR weapon wheel on a held Y", &mut st.xrVrWeaponWheel);
         ui::tooltip(
             c"Hold Y: opens the real-time VR wheel in front of you to pick weapons, arm cyberware, grenades or healing items.\nOff: uses the game's built-in slow-motion wheel.",

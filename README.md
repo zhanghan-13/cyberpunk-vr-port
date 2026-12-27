@@ -11,8 +11,11 @@
 > Hold Jump for a vault or push the turn stick up for a 1.5 m sidestep in the selected direction.
 > In water use the turn stick for depth. All gameplay stays in VR, including driving and ladders.
 > In dialogue, flick the move stick up or down, centre it and press A or X to confirm. Where the
-> game offers a skip, use B or hold Menu for 0.6 s. Detected seating transitions snap the view
-> without interrupting the story. To avoid driving,
+> game offers a dialogue skip, press B. As a passenger, click both sticks together to request
+> Skip Ride. Only an unambiguous native ride option can be activated by this request. No queued
+> skips, forced exits or automatic replies. Click and release the right stick to crouch on foot.
+> The HUD follows your head in a narrower area by default. Disable **Keep HUD and prompts in view**
+> to use your original layout. Detected seating transitions snap the view. To avoid driving,
 > set a custom map pin on foot and hold Menu twice within 8 s to request travel to a nearby unlocked
 > station. No automatic dialogue choices or vehicle exits. [Offline checks](tools/comfort_tests/README.md)
 

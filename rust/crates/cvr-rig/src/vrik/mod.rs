@@ -76,6 +76,7 @@ pub mod on_foot_delta_head;
 pub mod on_foot_move_xy;
 pub mod os_input;
 pub mod panzer;
+pub mod passenger_camera;
 pub mod patch_camera;
 pub mod performance;
 pub mod photo_capture;

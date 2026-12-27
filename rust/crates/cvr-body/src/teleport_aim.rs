@@ -15,6 +15,13 @@ pub struct AimFilter {
 }
 
 impl AimFilter {
+    /// The small dead zone only belongs to requests that succeeded. A tiny
+    /// correction from red to green has to reach the geometry check immediately.
+    pub fn rejected(&mut self) {
+        self.target = None;
+        self.extension = None;
+    }
+
     pub fn ray(&mut self, now: u64, hand: Point, direction: Point) -> (Point, Point) {
         let mut ray = (hand, direction);
         if let Some((at, p, d)) = self.last {
@@ -153,6 +160,17 @@ pub fn cue(delta: [f32; 2], forward: [f32; 2], yaw: f32) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_point_never_traps_a_small_valid_correction() {
+        let mut f = AimFilter::default();
+        let red = [0., 0.199];
+        let green = [0., 0.220];
+        assert_eq!(f.request(0, red), red);
+        f.rejected();
+        assert_eq!(f.request(33, green), green);
+        assert_eq!(f.request(67, [0., 0.223]), green);
+    }
 
     #[test]
     fn wall_edge_jitter_never_sticks_to_an_unseen_distant_floor() {

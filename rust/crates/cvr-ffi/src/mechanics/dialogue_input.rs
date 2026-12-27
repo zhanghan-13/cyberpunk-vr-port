@@ -5,6 +5,7 @@ use red4ext_abi::handle::Handle;
 
 pub(super) fn reset() {
     dialogue::publish(Context::Idle, 0);
+    dialogue::publish_crouch(false, 0);
 }
 
 fn context(player: &Handle, can_skip: bool) -> Option<Context> {

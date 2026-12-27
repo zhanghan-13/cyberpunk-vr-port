@@ -8,7 +8,7 @@ python -B tools/comfort_tests/run.py
 
 Use `--wiring-only` for the rendering boundary and localization checks without Rust.
 Pass `--input-dir "<game>/cyberpunkvrport/config/input/merged"` to also check the
-four native dialogue actions, pad button mappings and press events against an
+four native dialogue actions, press events and the Alternative crouch mapping against an
 installation. These XML checks are read-only.
 The tests exercise controller calibration, arc geometry, assisted landings, release
 revalidation, camera handoffs, marker geometry, saved controls, menu key timing,
@@ -31,3 +31,10 @@ Verify that a short Menu press pauses, a long press is a single
 request, and loss of focus or an intervening choice cancels the request. Check
 that unsupported actions warn once and preserve the VR view. Confirm travel
 only after reviewing the station. Changing the waypoint should cancel it.
+
+Check a story car from both a neutral seated position and after a room-scale step. Confirm
+that each eye follows the seat, leaning still works, B never dismounts V, and a two-stick
+press can only activate an available ride skip. With multiple replies or no offer, the
+request should explain what is available. Test a right-stick tap on foot, including with
+the left controller resting out of view. Check that a held grip still owns the gadget.
+Compare centred HUD corners to the original layout by toggling the comfort setting.

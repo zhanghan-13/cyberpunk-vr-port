@@ -112,6 +112,8 @@ pub fn step_distance(current: f32, target: f32, dt: f32) -> f32 {
 /// The player's settings of the panels (vrport.ini's xr_hud_*, xr_interaction_*, xr_loot_follow_deg).
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
+    /// Bring the ordinary HUD and the prompt panel into the centre of the headset.
+    pub compact: bool,
     pub follow_mode: i32,
     pub stereo_depth: bool,
     pub follow_deg: f32,
@@ -276,7 +278,8 @@ impl Placer {
             s.follow_deg
         };
         // A zero interaction or loot cone is the head-locked panel, like the hit marker's.
-        let head_locked = channel == BASILISK || channel == SURVEILLANCE || channel == HIT_MARKER || (channel == INTERACTION && degrees <= 0.0);
+        let centered = s.compact && matches!(channel, MAIN | INTERACTION);
+        let head_locked = centered || channel == BASILISK || channel == SURVEILLANCE || channel == HIT_MARKER || (channel == INTERACTION && degrees <= 0.0);
         let wanted_mode = if head_locked {
             2
         } else if channel == MAIN {
@@ -349,7 +352,7 @@ impl Placer {
         let (orientation, position) = if head_locked {
             // A zero cone follows the complete head immediately. Unify both SURVEILLANCE (scanner) and
             // INTERACTION (looting / world prompts) on the angular-midpoint vertical gaze centre.
-            let gaze_y = if channel == SURVEILLANCE || channel == INTERACTION { f.gaze_y } else { 0.0 };
+            let gaze_y = if centered || channel == SURVEILLANCE || channel == INTERACTION { f.gaze_y } else { 0.0 };
             let o = rotate_vector(f.orientation, Vec3 { x: 0.0, y: distance * gaze_y, z: -distance });
             (f.orientation, Vec3 { x: h.x + o.x, y: h.y + o.y, z: h.z + o.z })
         } else {
@@ -366,7 +369,14 @@ impl Placer {
             hand_out = self.hand_out_scale[slot];
         }
         let grow = if configured > 0.0 { clearance::grow_factor(configured, distance, s.clearance_grow) } else { 1.0 };
-        let height = 2.0 * distance * tan(panel_fov * 0.5) * grow * hand_out;
+        let mut height = 2.0 * distance * tan(panel_fov * 0.5) * grow * hand_out;
+        if centered {
+            // The game sometimes supplies a wide rather than a square HUD.
+            // Bound both axes, maintaining aspect and any smaller user setting.
+            let vertical = if channel == MAIN { 52. } else { 58. };
+            let half = tan(0.5 * vertical * RAD).min(tan(31. * RAD) / aspect);
+            height = height.min(2. * distance * half);
+        }
         Some(Panel {
             orientation,
             position,
@@ -386,6 +396,7 @@ mod tests {
     }
     fn settings() -> Settings {
         Settings {
+            compact: false,
             follow_mode: 0,
             stereo_depth: true,
             follow_deg: 60.0,
@@ -444,6 +455,33 @@ mod tests {
         assert!(g > 1.0 && g < 1.2);
         assert!(near(step_distance(1.0, 1.2, 1.0), 1.2));
     }
+    #[test]
+    fn compact_hud_tracks_both_axes_and_keeps_corners_in_view() {
+        let mut placer = Placer::new();
+        let compact = Settings { compact: true, fov: 70., ..settings() };
+        for c in [CANVAS, Canvas { width: 3840, height: 3840, loot_visible: false }, Canvas { width: 3840, height: 2160, loot_visible: false }] {
+            for channel in [MAIN, INTERACTION] {
+                let mut f = frame(0., 1_000_000_000);
+                placer.place(channel, &compact, &f, &c).unwrap();
+                f.orientation = Quat { x: 0.3, y: 0.4, z: 0., w: 0.75f32.sqrt() };
+                f.time_ns += 12_000_000;
+                let panel = placer.place(channel, &compact, &f, &c).unwrap();
+                let d = if channel == MAIN { compact.distance } else { compact.interaction_distance };
+                assert_eq!(panel.orientation, f.orientation);
+                assert!(panel.width <= 2. * d * tan(31. * RAD) + 0.0001);
+                assert!(panel.height <= 2. * d * tan(29. * RAD) + 0.0001);
+                assert!(near(panel.width / panel.height, c.width as f32 / c.height as f32));
+            }
+        }
+        let f = frame(0., 1_100_000_000);
+        let ordinary = placer.place(MAIN, &settings(), &f, &CANVAS).unwrap();
+        assert_eq!(ordinary, Placer::new().place(MAIN, &settings(), &f, &CANVAS).unwrap());
+        for channel in [SURVEILLANCE, HIT_MARKER, BASILISK] {
+            let original = Settings { compact: false, ..compact };
+            assert_eq!(Placer::new().place(channel, &compact, &f, &CANVAS), Placer::new().place(channel, &original, &f, &CANVAS));
+        }
+    }
+
     #[test]
     fn the_main_panel_stands_ahead_and_holds_its_cone() {
         let (mut p, s) = (Placer::new(), settings());

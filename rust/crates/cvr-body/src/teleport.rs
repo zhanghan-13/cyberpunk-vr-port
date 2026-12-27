@@ -349,7 +349,9 @@ impl Gesture {
                     *released = None;
                     // Ignore the spring's fast return through shorter distances.
                     // A deliberate reduction settles and gets a new preview.
-                    let settling = previous[0].hypot(previous[1]) - mag > 0.09;
+                    // In hand mode the thumbstick only arms the gesture. Its
+                    // spring cannot shorten the ray or invalidate a second pose.
+                    let settling = !pointing && previous[0].hypot(previous[1]) - mag > 0.09;
                     let switched = std::mem::discriminant(kind) != std::mem::discriminant(&input.kind);
                     *previous = stick;
                     let interval = if pointing { 33 } else { 55 };
@@ -553,6 +555,18 @@ mod tests {
         tap.advance(10, neutral, false);
         tap.advance(20, forward, false);
         assert_eq!(tap.advance(110, neutral, false), Hide);
+    }
+
+    #[test]
+    fn partial_spring_return_still_samples_the_controller() {
+        let mut g = Gesture::default();
+        let point = |axis| Input { kind: Kind::Point { side: 0 }, ..sample(axis) };
+        g.advance(0, point(0.), false);
+        assert_eq!(g.advance(10, point(1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(50, point(0.78), false), Preview([0., 0.78]));
+        assert_eq!(g.advance(90, point(0.), false), Keep);
+        assert_eq!(g.advance(122, point(0.), false), CloseEyes);
+        assert_eq!(g.advance(150, point(0.), true), Commit);
     }
 
     #[test]

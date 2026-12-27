@@ -86,6 +86,7 @@ fn cache() -> &'static Cache {
 }
 
 static MOUNTED_VEHICLE: AtomicUsize = AtomicUsize::new(0);
+static MOUNTED_CAR: AtomicUsize = AtomicUsize::new(0);
 /// The primary and left weapons last seen, compared only.
 static PREVIOUS_WEAPON: AtomicUsize = AtomicUsize::new(0);
 static PREVIOUS_LEFT_WEAPON: AtomicUsize = AtomicUsize::new(0);
@@ -93,6 +94,65 @@ static PREVIOUS_LEFT_WEAPON: AtomicUsize = AtomicUsize::new(0);
 #[no_mangle]
 pub extern "C" fn cvr_mounted_vehicle_identity() -> usize {
     MOUNTED_VEHICLE.load(Acquire)
+}
+
+pub(crate) fn clear_passenger_seat() {
+    cvr_rig::vrik::passenger_camera::publish(None);
+}
+
+fn scene_passenger(player: &Handle) -> bool {
+    // IsDriver can be registered on the native class or as a scripted
+    // VehicleComponent::IsDriver global. Resolve the latter on the game
+    // thread only, using the same typed dispatcher as other mechanics.
+    // SAFETY: player is held by the calling game tick.
+    match unsafe { is_driver(player) } {
+        0 => true,
+        1 => false,
+        _ => {
+            use crate::script_call::{invoke, static_function_for, Value};
+            let args = [Value::Handle(player)];
+            let Some(f) = static_function_for("VehicleComponent", "IsDriver", &args) else { return false };
+            if !f.return_type().is_some_and(|t| t.name() == CName::hashed("Bool")) {
+                return false;
+            }
+            // SAFETY: a static method with a verified boolean result. The
+            // dispatcher supplies the implicit game instance.
+            unsafe { invoke::<bool>(core::ptr::null_mut(), f, &args) == Some(false) }
+        }
+    }
+}
+
+/// Game thread only. The Scene value represents both kinds of seat; the
+/// absence of the driving flag is not sufficient evidence of a passenger.
+pub(crate) fn passenger_seat(player: &Handle) -> bool {
+    use cvr_render::cpp_services as live;
+    let vehicle = cvr_mounted_vehicle_identity();
+    let mut passenger = false;
+    if !player.is_null() && vehicle != 0 && live::cvr_cpp_menu_mode() == 0 && !live::cvr_cpp_lobby_world_shown()
+        && cvr_xr::events::cvr_xr_session_shared_ref().focused.load(Relaxed)
+        && !live::cvr_cpp_in_braindance() && !live::cvr_cpp_remote_cam_on()
+        && (!(live::cvr_cpp_braindance_active() || live::cvr_cpp_device_cam_active()) || cvr_rig::vrik::workspot_camera::story_camera())
+    {
+        // SAFETY: a live player held on the game's mechanics tick. Check the
+        // weak mount again before trusting the asynchronously refreshed flags.
+        unsafe {
+            let mount = cache().mounted_vehicle.and_then(|prop| prop.value_ptr::<WeakHandle>(player.instance).as_ref());
+            let state = cache().vehicle_state.and_then(|prop| prop.value_ptr::<i32>(player.instance).as_ref()).copied();
+            if let (Some(mount), Some(state)) = (mount, state) {
+                let mounted = mount.lock();
+                if mounted.instance as usize == vehicle && !live::cvr_cpp_is_driving() && state == live::cvr_cpp_pose_vehicle_state() {
+                    passenger = match state {
+                        cvr_body::policy::psm_vehicle::PASSENGER => true,
+                        7 => scene_passenger(player),
+                        _ => false,
+                    };
+                }
+            }
+        }
+    }
+    let car = passenger && MOUNTED_CAR.load(Acquire) == vehicle;
+    cvr_rig::vrik::passenger_camera::publish(car.then_some((player.instance as usize, vehicle)));
+    passenger
 }
 
 /// PSMVehicle::Driving and DriverCombat (Anim/VehiclePosePolicy.hpp IsDrivingVehicleState).
@@ -154,6 +214,7 @@ pub extern "C" fn cvr_cpp_refresh_player_camera_state() {
         core::ptr::write_volatile(&raw mut g_isInVehicle, in_vehicle);
         cvr_rig::vrik::wheel_grab::cvr_anim_wheel_set_mounted_car(mounted_car);
         cvr_rig::vrik::wheel_grab::cvr_anim_wheel_set_mounted_bike(mounted_bike);
+        MOUNTED_CAR.store(if mounted_car { mounted_identity } else { 0 }, Release);
         MOUNTED_VEHICLE.store(mounted_identity, Release);
         // PlayerPuppet::vehicleState mirrors PSM.Vehicle. Combat is passenger window combat; DriverCombat is a
         // separate state. A missing IsDriver function must never classify every mounted passenger as the driver.
@@ -263,6 +324,9 @@ unsafe fn is_driver(player: *const Handle) -> i32 {
     });
     // SAFETY: a registered function, for the process.
     let Some(f) = (unsafe { (found as *const red4ext_abi::function::BaseFunction).as_ref() }) else { return -1 };
+    if !f.return_type().is_some_and(|t| t.name() == CName::hashed("Bool")) || f.params.as_slice().len() != 2 {
+        return -1;
+    }
     if player.is_null() || unsafe { (*player).instance.is_null() } {
         return -1;
     }

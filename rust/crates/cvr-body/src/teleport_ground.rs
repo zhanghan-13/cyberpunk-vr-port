@@ -2,7 +2,8 @@
 //! sweep of the game's character controller and may miss thin obstacles.
 
 type Point = [f32; 3];
-const RADIUS: f32 = 0.32; // native_tweaks.rs: standing capsule (0.25) and contact offset (0.07).
+const CAPSULE: f32 = 0.25; // Standing radius in native_tweaks.rs.
+const RADIUS: f32 = CAPSULE + 0.07; // Include the contact offset.
 const CORNER: f32 = (std::f32::consts::SQRT_2 - 1.0) * RADIUS;
 const HEAD: f32 = 1.85;
 const STEP: f32 = 0.27;
@@ -12,14 +13,35 @@ const PREVIEW_BUDGET: usize = 300;
 const JUMP_RISE: f32 = 1.0;
 const MAX_GAP: f32 = 1.25;
 
+/// A failed preview is distinct from a physics query which could not be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandingFailure {
+    Range,
+    Ground,
+    Slope,
+    Blocked,
+    Clearance,
+    Query,
+    Budget,
+}
+
 #[derive(Clone, Copy)]
 enum Reject {
-    Invalid,
-    Blocked(f32, f32), // First missing/steep ground sample and preceding floor height.
-    Rim(f32),          // Missing support at the destination perimeter.
-    Contact(Point),    // A blocker in the body sweep.
+    Abort(LandingFailure),
+    Blocked(f32, f32, LandingFailure), // Distance to discontinuity and preceding floor height.
+    Rim(f32, usize),                   // Height and index of unsupported perimeter sample.
+    Contact(Point, LandingFailure),
 }
-use Reject::{Blocked, Contact, Invalid, Rim};
+use Reject::{Abort, Blocked, Contact, Rim};
+
+impl Reject {
+    fn failure(self) -> LandingFailure {
+        match self {
+            Abort(reason) | Blocked(_, _, reason) | Contact(_, reason) => reason,
+            Rim(..) => LandingFailure::Ground,
+        }
+    }
+}
 
 /// `origin` is the player's feet. `ray` probes static ground when the flag is
 /// true and blockers otherwise. A missing floor or failed query always cancels.
@@ -31,41 +53,68 @@ pub fn landing(origin: Point, delta: [f32; 2], ray: impl FnMut(Point, Point, boo
 /// Walking preview only. Fit a grazed doorway or stop short of the obstruction.
 /// Every candidate needs a complete check. Never retry a failed physics query
 /// or shorten a previously displayed target when the stick is released.
-pub fn assisted_landing(
+pub fn assisted_landing(origin: Point, delta: [f32; 2], ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>) -> Option<Point> {
+    assisted_landing_result(origin, delta, ray).ok()
+}
+
+pub fn assisted_landing_result(
+    origin: Point,
+    delta: [f32; 2],
+    mut ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+) -> Result<Point, LandingFailure> {
+    let mut calls = 0;
+    let result = preview(origin, delta, |a, b, floor| {
+        calls += 1;
+        if calls > PREVIEW_BUDGET {
+            return Err(());
+        }
+        ray(a, b, floor)
+    });
+    if calls > PREVIEW_BUDGET {
+        Err(LandingFailure::Budget)
+    } else {
+        result
+    }
+}
+
+fn preview(
     origin: Point,
     mut delta: [f32; 2],
-    mut ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
-) -> Option<Point> {
-    let mut budget = PREVIEW_BUDGET;
-    let mut limited = |a, b, floor| {
-        budget = budget.checked_sub(1).ok_or(())?;
-        ray(a, b, floor)
-    };
-    // Three forward checks and, at most, one straight but slightly offset route.
+    mut limited: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+) -> Result<Point, LandingFailure> {
+    let mut failure = None;
     for attempt in 0..3 {
         let obstruction = match probe(origin, delta, false, &mut limited) {
-            Ok(point) => return Some(point),
-            Err(Invalid) => return None,
+            Ok(point) => return Ok(point),
+            Err(Abort(reason)) => return Err(reason),
             Err(reason) => reason,
         };
+        failure.get_or_insert(obstruction.failure());
         if attempt == 2 {
             break;
         }
-        let (stop, offset) = fit(origin, delta, obstruction, attempt == 0, &mut limited).ok()?;
+        let (stop, offset) = fit(origin, delta, obstruction, attempt == 0, &mut limited).map_err(|_| LandingFailure::Query)?;
         if let Some(candidate) = offset {
             match probe(origin, candidate, false, &mut limited) {
-                Ok(point) => return Some(point),
-                Err(Invalid) => return None,
+                Ok(point) => return Ok(point),
+                Err(Abort(reason)) => return Err(reason),
                 Err(_) => {}
             }
         }
+        // The last safe few decimetres before a rim can be shorter than the
+        // conservative setback. A short candidate still needs all five supports.
+        let stop = if matches!(obstruction, Rim(_, 0)) && delta[0].hypot(delta[1]) > 0.23 {
+            stop.max(0.22)
+        } else {
+            stop
+        };
         if stop < 0.20 {
-            return None;
+            break;
         }
         let scale = stop / delta[0].hypot(delta[1]);
         delta = delta.map(|v| v * scale);
     }
-    None
+    Err(failure.unwrap_or(LandingFailure::Blocked))
 }
 
 // A centre hit alone understates the clearance needed at an oblique wall.
@@ -82,10 +131,10 @@ fn fit(
     let dir = [dx / length, dy / length];
     let depth = |p: Point| (p[0] - x) * dir[0] + (p[1] - y) * dir[1];
     let (z, fallback, mut center) = match reason {
-        Invalid => return Err(()),
-        Blocked(at, ground) => (ground + 0.7, at - RADIUS, true),
-        Rim(ground) => (ground + 0.7, length - RADIUS, false),
-        Contact(p) => {
+        Abort(_) => return Err(()),
+        Blocked(at, ground, _) => (ground + 0.7, at - RADIUS, true),
+        Rim(ground, _) => (ground + 0.7, length - RADIUS, false),
+        Contact(p, _) => {
             let side = ((p[1] - y) * dir[0] - (p[0] - x) * dir[1]).abs();
             let nose = (RADIUS + CORNER - side).clamp(CORNER, RADIUS);
             (p[2], depth(p) - nose, side < 0.02)
@@ -109,7 +158,7 @@ fn fit(
         }
     }
     // Never extend past a known hole or a hit between the sampled lanes.
-    if !matches!(reason, Rim(_)) || !(left || right || center) {
+    if !matches!(reason, Rim(..)) || !(left || right || center) {
         stop = stop.min(fallback);
     }
     // When aiming just short of an angled wall, only a corner may touch.
@@ -123,7 +172,19 @@ fn fit(
         stop = stop.min(nearest - RADIUS);
     }
     stop -= 0.02;
-    if allow_offset && !center && left != right && nearest <= length {
+    // A walkway edge can lack support without returning a horizontal hit.
+    // Use the failed rim sample to move *away* from that edge.
+    let side = match reason {
+        Rim(_, 2) if !right => Some(1.0),
+        Rim(_, 3) if !left => Some(-1.0),
+        Contact(p, _) if !left && !right => {
+            let across = (p[1] - y) * dir[0] - (p[0] - x) * dir[1];
+            (across.abs() >= 0.15).then_some(across.signum())
+        }
+        _ if left != right && nearest <= length => Some(if left { 1.0 } else { -1.0 }),
+        _ => None,
+    };
+    if let Some(side) = side.filter(|_| allow_offset && !center) {
         // A rim or headroom failure can precede the longitudinal sweep.
         // Never steer around a barrier in the original line of travel.
         for h in [0.30, 1., HEAD] {
@@ -133,17 +194,24 @@ fn fit(
         }
         // Only a shoulder clipped the jamb. Keep the range, steer away from
         // that side, and cheaply discard offsets which still clip the jamb.
-        let side = if left { 1.0 } else { -1.0 };
-        for shift in [0.10, 0.15, 0.20, 0.25, 0.30] {
-            if shift > length * 0.25 {
+        for shift in [0.10, 0.15, 0.20, 0.25, 0.30, 0.36] {
+            if shift > length * 0.35 {
                 break;
             }
             let along = (length * length - shift * shift).sqrt();
             let delta = [dir[0] * along + dir[1] * shift * side, dir[1] * along - dir[0] * shift * side];
             let heading = delta.map(|v| v / length);
+            if let Rim(ground, _) = reason {
+                let [px, py, _] = point(heading, length, side * RADIUS);
+                if floor_hit(px, py, ground, 0.45, &mut ray)?.is_none() {
+                    continue;
+                }
+            }
             let shoulder = point(heading, length + CORNER, side * RADIUS);
             let corner = point(heading, length + RADIUS, side * CORNER);
-            if blocker(point(heading, 0., side * RADIUS), shoulder, &mut ray)?.is_none() && blocker(shoulder, corner, &mut ray)?.is_none() {
+            let start = point(heading, 0., side * RADIUS);
+            let inner = point(heading, 0., side * CAPSULE);
+            if shoulder_hit(start, shoulder, Some(inner), &mut ray)?.is_none() && blocker(shoulder, corner, &mut ray)?.is_none() {
                 return Ok((stop, Some(delta)));
             }
         }
@@ -151,10 +219,53 @@ fn fit(
     Ok((stop, None))
 }
 
+fn floor_hit(
+    x: f32,
+    y: f32,
+    base: f32,
+    reach: f32,
+    mut ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+) -> Result<Option<f32>, ()> {
+    let Some(hit) = ray([x, y, base + reach], [x, y, base - reach], true)? else {
+        return Ok(None);
+    };
+    if !hit.iter().all(|v| v.is_finite()) || (hit[0] - x).abs() > 0.02 || (hit[1] - y).abs() > 0.02 || (hit[2] - base).abs() > reach + 0.01
+    {
+        return Err(());
+    }
+    Ok(Some(hit[2]))
+}
+
 fn blocker(a: Point, b: Point, mut ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>) -> Result<Option<Point>, ()> {
     let hit = ray(a, b, false)?;
     if hit.is_some_and(|p| (0..3).any(|i| !(a[i].min(b[i]) - 0.02..=a[i].max(b[i]) + 0.02).contains(&p[i]))) {
         return Err(());
+    }
+    Ok(hit)
+}
+
+// A grounded player can already touch a wall with the *contact margin*.
+// An outside shoulder ray then hits the wall on its way out. Only when the
+// initial 7 cm strip really intersects a surface, recheck from the physical
+// capsule and restore the full margin within the first metre.
+fn shoulder_hit(
+    a: Point,
+    b: Point,
+    inner: Option<Point>,
+    mut ray: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+) -> Result<Option<Point>, ()> {
+    let hit = blocker(a, b, &mut ray)?;
+    if let (Some(p), Some(inner)) = (hit, inner) {
+        if (p[0] - a[0]).hypot(p[1] - a[1]) <= 1.0 && blocker(inner, a, &mut ray)?.is_some() {
+            let distance = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if distance <= 1.0 {
+                return blocker(inner, b, ray);
+            }
+            let mid = core::array::from_fn(|i| a[i] + (b[i] - a[i]) / distance);
+            if blocker(inner, mid, &mut ray)?.is_none() {
+                return blocker(mid, b, ray);
+            }
+        }
     }
     Ok(hit)
 }
@@ -175,7 +286,7 @@ fn probe(
     let distance = dx.hypot(dy);
     let range = if jump { 0.35..=5.05 } else { 0.20..=WALK_LIMIT };
     if !origin.iter().all(|v| v.is_finite()) || !range.contains(&distance) {
-        return Err(Invalid);
+        return Err(Abort(LandingFailure::Range));
     }
     let [x, y, z] = origin;
     let (tx, ty) = (x + dx, y + dy);
@@ -183,19 +294,7 @@ fn probe(
 
     // A clear scan can be part of a jump gap. Failed or corrupt queries
     // must cancel the entire request, even in mid-air.
-    let mut floor = |px, py, base: f32, reach: f32| {
-        let Some(hit) = ray([px, py, base + reach], [px, py, base - reach], true).map_err(|_| Invalid)? else {
-            return Ok(None);
-        };
-        if !hit.iter().all(|v| v.is_finite())
-            || (hit[0] - px).abs() > 0.02
-            || (hit[1] - py).abs() > 0.02
-            || (hit[2] - base).abs() > reach + 0.01
-        {
-            return Err(Invalid);
-        }
-        Ok(Some(hit[2]))
-    };
+    let mut floor = |px, py, base, reach| floor_hit(px, py, base, reach, &mut ray).map_err(|_| Abort(LandingFailure::Query));
     // Previous teleports leave a little clearance above the ground. Use
     // the actual tread so a first step down doesn't inherit that height.
     // Allow extra clearance *below* a grounded player on a ramp or curb.
@@ -204,7 +303,7 @@ fn probe(
     } else {
         floor(x, y, z - 0.08, 0.23)?
     }
-    .ok_or(Invalid)?;
+    .ok_or(Abort(LandingFailure::Ground))?;
     let count = (distance / SPACING).ceil() as usize;
     let step = distance / count as f32;
     let mut heights = [z; (WALK_LIMIT / SPACING) as usize + 2];
@@ -217,19 +316,33 @@ fn probe(
                 Some(h) if (h - z).abs() <= JUMP_RISE => heights[n] = h,
                 // Count the interval to the far edge too.
                 None if n < count && gap + 2.0 * step <= MAX_GAP => gap += step,
-                _ => return Err(Invalid),
+                _ => return Err(Abort(LandingFailure::Ground)),
             }
         } else {
             let prev = heights[n - 1];
             let at = step * n as f32;
-            heights[n] = floor(px, py, prev, 0.4)?.ok_or(Blocked(at, prev))?;
+            heights[n] = floor(px, py, prev, 0.4)?.ok_or(Blocked(at, prev, LandingFailure::Ground))?;
             let dz = heights[n] - prev;
             // Bound the grade over every sub-run, allowing one riser of
             // quantisation. A level approach can't buy extra climbing height.
             rise = (rise + dz - 0.70 * step).max(0.0);
             fall = (fall - dz - 0.70 * step).max(0.0);
-            if dz.abs() > STEP || rise.max(fall) > 0.19 {
-                return Err(Blocked(at, prev));
+            if dz.abs() > STEP {
+                return Err(Blocked(at, prev, LandingFailure::Slope));
+            }
+            if rise.max(fall) > 0.19 {
+                // A short flight of steep *steps* can exceed the ramp limit.
+                // Verify a flat tread between samples before resetting the grade.
+                let reject = Blocked(at, prev, LandingFailure::Slope);
+                if !(0.10..=0.22).contains(&dz.abs()) || dz.abs() > step * 1.1 {
+                    return Err(reject);
+                }
+                let mid = floor(px - dx * 0.5 / count as f32, py - dy * 0.5 / count as f32, prev, 0.3)?.ok_or(reject)?;
+                if (mid - prev).abs().min((mid - heights[n]).abs()) > 0.015 {
+                    return Err(reject);
+                }
+                rise = 0.;
+                fall = 0.;
             }
         }
     }
@@ -240,19 +353,47 @@ fn probe(
     let rim = [(fx, fy), (-fx, -fy), (-fy, fx), (fy, -fx), (0.0, 0.0)];
     let mut support = [ground; 5];
     for (i, (u, v)) in rim[..4].iter().copied().enumerate() {
-        let h = floor(tx + u, ty + v, ground, 0.45)?.ok_or(Rim(ground))?;
+        let h = floor(tx + u, ty + v, ground, 0.45)?.ok_or(Rim(ground, i))?;
         if (h - ground).abs() > STEP {
-            let mid = floor(tx + u * 0.5, ty + v * 0.5, ground, 0.3)?.ok_or(Rim(ground))?;
+            let mid = floor(tx + u * 0.5, ty + v * 0.5, ground, 0.3)?.ok_or(Rim(ground, i))?;
             if (mid - ground).abs() > STEP || (mid - h).abs() > STEP {
-                return Err(Rim(ground));
+                return Err(Rim(ground, i));
             }
         }
         support[i] = h;
     }
 
-    let mut clear = |a: Point, b: Point| {
-        if let Some(hit) = blocker(a, b, &mut ray).map_err(|_| Invalid)? {
-            return Err(Contact(hit));
+    let mut clear = |a: Point, b: Point, inner: Option<Point>, tread_side: f32| {
+        if let Some(hit) = shoulder_hit(a, b, inner, &mut ray).map_err(|_| Abort(LandingFailure::Query))? {
+            // On diagonal stairs the uphill knee can meet the *next* riser
+            // before the centre of the body does. Require a real static tread
+            // no higher than one step above the centre, then repeat that lane
+            // at its local height. Chest, head, and centre never get this pass.
+            if tread_side != 0. && (a[2] - b[2]).abs() > 0.05 {
+                let ahead = (b[2] - a[2]).signum() * 0.015 / distance;
+                let (px, py) = (hit[0] + dx * ahead, hit[1] + dy * ahead);
+                let outer = floor_hit(px, py, hit[2], STEP, &mut ray).map_err(|_| Abort(LandingFailure::Query))?;
+                let center = floor_hit(px + fy * tread_side, py - fx * tread_side, hit[2] - 0.20, 0.35, &mut ray)
+                    .map_err(|_| Abort(LandingFailure::Query))?;
+                if let (Some(top), Some(base)) = (outer, center) {
+                    let offset = top - base;
+                    if top >= hit[2] - 0.02 && (0.04..=STEP).contains(&offset) {
+                        let lift = |[x, y, z]: Point| [x, y, z + offset];
+                        if shoulder_hit(lift(a), lift(b), inner.map(lift), &mut ray)
+                            .map_err(|_| Abort(LandingFailure::Query))?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let reason = if a[0] == b[0] && a[1] == b[1] {
+                LandingFailure::Clearance
+            } else {
+                LandingFailure::Blocked
+            };
+            return Err(Contact(hit, reason));
         }
         Ok(())
     };
@@ -262,14 +403,14 @@ fn probe(
         let t = i as f32 / count as f32;
         let base = if jump { apex } else { heights[i] };
         let at = |h| [x + dx * t, y + dy * t, base + h];
-        clear(at(0.10), at(HEAD))?;
+        clear(at(0.10), at(HEAD), None, 0.)?;
     }
     for ((u, v), h) in rim.into_iter().zip(support) {
         let top = if jump { apex } else { ground.max(h) };
         let at = |height| [tx + u, ty + v, height];
-        clear(at(h + 0.10), at(top + HEAD))?;
+        clear(at(h + 0.10), at(top + HEAD), None, 0.)?;
         if jump {
-            clear([x + u, y + v, z + 0.10], [x + u, y + v, apex + HEAD])?;
+            clear([x + u, y + v, z + 0.10], [x + u, y + v, apex + HEAD], None, 0.)?;
         }
     }
 
@@ -290,8 +431,13 @@ fn probe(
         for side in [0.0, -1.0, 1.0] {
             for h in [if jump { 0.0 } else { 0.30 }, 1.0, HEAD] {
                 let lane = |p: Point| [p[0] - fy * side, p[1] + fx * side, p[2] + h];
+                let tread_side = if !jump && h == 0.30 { side } else { 0. };
+                let inner = (!jump && i == 0 && side != 0.0).then(|| {
+                    let scale = side * CAPSULE / RADIUS;
+                    [x - fy * scale, y + fx * scale, z + h]
+                });
                 if n != count {
-                    clear(lane(a), lane(b))?;
+                    clear(lane(a), lane(b), inner, tread_side)?;
                     continue;
                 }
                 // A circumscribed octagon keeps the shoulder clearance but
@@ -300,12 +446,12 @@ fn probe(
                 let tip = [tx + fx, ty + fy, b[2].max(support[0]) + h];
                 let corner = |s: f32| [tip[0] - fy * inset * s, tip[1] + fx * inset * s, tip[2]];
                 if side == 0.0 {
-                    clear(lane(a), tip)?;
-                    clear(corner(-1.0), corner(1.0))?;
+                    clear(lane(a), tip, None, 0.)?;
+                    clear(corner(-1.0), corner(1.0), None, 0.)?;
                 } else {
                     let edge = lane([tx + inset * fx, ty + inset * fy, b[2]]);
-                    clear(lane(a), edge)?;
-                    clear(edge, corner(side))?;
+                    clear(lane(a), edge, inner, tread_side)?;
+                    clear(edge, corner(side), None, 0.)?;
                 }
             }
         }
@@ -499,14 +645,14 @@ mod tests {
     #[test]
     fn preview_caps_cost_even_when_each_new_endpoint_is_blocked() {
         let mut queries = 0;
-        let point = assisted_landing([0.; 3], [12., 0.], |a, b, floor| {
+        let point = assisted_landing_result([0.; 3], [12., 0.], |a, b, floor| {
             queries += 1;
             if floor {
                 return Ok(Some([a[0], a[1], 0.]));
             }
             Ok((b[0] - a[0] > 10. && a[1] > 0.30 && a[2] > 1.8).then_some(b))
         });
-        assert!(point.is_none());
+        assert_eq!(point, Err(LandingFailure::Budget));
         assert_eq!(queries, PREVIEW_BUDGET);
     }
 
@@ -564,6 +710,87 @@ mod tests {
             assert!((x - previous[0]).hypot(y - previous[1]) < 0.11);
             previous = [x, y];
         }
+    }
+
+    #[test]
+    fn a_close_wall_allows_departures_and_shallow_aim_sweeps_but_never_crossing() {
+        for side in [-1., 1.] {
+            let wall = panel(side * 0.28, |_| true);
+            for i in -15..=10 {
+                let delta = [side * i as f32 * 0.01, 2.5];
+                let [x, y, z] = assisted_landing_result([0.; 3], delta, &wall).unwrap();
+                assert!(y > 2.4 && x * side < -0.04, "aim {delta:?} -> {x}, {y}");
+                assert_eq!(landing([0.; 3], [x, y], &wall), Some([x, y, z]));
+            }
+            assert!(assisted_landing([0.; 3], [2. * side, 0.], &wall).is_none());
+            assert!(landing([0.; 3], [1. * side, 0.25], &wall).is_none());
+        }
+    }
+
+    #[test]
+    fn an_unsupported_shoulder_can_move_inland_but_never_land_over_a_void() {
+        for side in [-1., 1.] {
+            let cliff = |a: Point, _, floor: bool| Ok((floor && side * a[1] < 0.22).then_some([a[0], a[1], 0.]));
+            for i in -5..=12 {
+                let delta = [2.0, side * i as f32 * 0.01];
+                let [x, y, z] = assisted_landing_result([0.; 3], delta, cliff).unwrap();
+                assert!(x > 1.9 && y * side < -0.095);
+                assert_eq!(landing([0.; 3], [x, y], cliff), Some([x, y, z]));
+            }
+            assert!(assisted_landing([0.; 3], [0., side * 2.], cliff).is_none());
+        }
+        let lip = |a: Point, _, floor: bool| Ok((floor && a[0] < 0.58).then_some([a[0], a[1], 0.]));
+        assert!(assisted_landing([0.; 3], [0.40, 0.], lip).unwrap()[0] <= 0.26);
+    }
+
+    #[test]
+    fn diagonal_staircases_and_cross_slopes_recheck_at_the_displayed_point() {
+        for sign in [-1., 1.] {
+            for (run, rise) in [(0.25, 0.20), (0.28, 0.18), (0., 0.65)] {
+                let ground = |x: f32| sign * rise * if run > 0. { ((x + 0.08) / run).floor() } else { x };
+                let world = |a: Point, b: Point, floor: bool| {
+                    if floor {
+                        let z = ground(a[0]);
+                        return Ok((b[2]..=a[2]).contains(&z).then_some([a[0], a[1], z]));
+                    }
+                    for i in 0..=200 {
+                        let p = std::array::from_fn(|j| a[j] + (b[j] - a[j]) * i as f32 / 200.);
+                        if p[2] <= ground(p[0]) {
+                            return Ok(Some(p));
+                        }
+                    }
+                    Ok(None)
+                };
+                for n in 0..=30 {
+                    let y = n as f32 * 0.1;
+                    let delta = [3., y];
+                    let dest = landing([0.; 3], delta, world);
+                    assert_eq!(dest, Some([3., y, ground(3.) + 0.04]), "rise {sign} * {rise} run {run} y {y}");
+                    assert_eq!(assisted_landing([0.; 3], delta, world), dest);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejection_diagnostics_distinguish_support_geometry_and_query_errors() {
+        use LandingFailure::*;
+        let d = [2., 0.];
+        let p = [0.; 3];
+        assert_eq!(assisted_landing_result(p, [0.1, 0.], |_, _, _| unreachable!()), Err(Range));
+        assert_eq!(assisted_landing_result(p, d, |_, _, _| Err(())), Err(Query));
+        assert_eq!(assisted_landing_result(p, d, |_, _, _| Ok(None)), Err(Ground));
+        assert_eq!(assisted_landing_result(p, d, panel(0.44, |_| true)), Err(Blocked));
+        let step = |a: Point, _, floor: bool| Ok(floor.then_some([a[0], a[1], if a[0] > 0.1 { 0.35 } else { 0. }]));
+        assert_eq!(assisted_landing_result(p, d, step), Err(Slope));
+        let beam = |a: Point, b: Point, floor: bool| {
+            Ok(if floor {
+                Some([a[0], a[1], 0.])
+            } else {
+                (a[2] < 1.6 && b[2] >= 1.6).then_some([a[0], a[1], 1.6])
+            })
+        };
+        assert_eq!(assisted_landing_result(p, d, beam), Err(Clearance));
     }
 
     #[test]

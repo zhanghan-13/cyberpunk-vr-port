@@ -160,6 +160,7 @@ pub unsafe extern "C" fn CvrPoseTransportBind(exe: usize, originals: *const usiz
 struct ExternalHead {
     head: HeadPose,
     id: u64,
+    passenger: Option<[f32; 3]>,
 }
 #[derive(Clone, Copy, Default)]
 struct ExternalSelection {
@@ -188,7 +189,7 @@ static LEASES: Mutex<Leases> = Mutex::new(Leases {
 const KEY_ZERO: ExternalViewKey = ExternalViewKey { player_camera: 0, eye_camera: 0, origin: 0 };
 const SELECTION_ZERO: ExternalSelection = ExternalSelection {
     main: ExternalViewPose { position: [0; 3], rotation: Quat::IDENTITY },
-    sample: ExternalHead { head: HEAD_ZERO, id: 0 },
+    sample: ExternalHead { head: HEAD_ZERO, id: 0, passenger: None },
     fov: 0.0,
     external_view: false,
 };
@@ -229,7 +230,15 @@ fn external_head_read(sample: &mut ExternalHead, includes_fpp: bool) -> bool {
         if !source.valid() || source.payload.view != 1 || !source.payload.head.valid || source.payload.head.origin_serial != unsafe { cvr_cpp_xr_tracking_origin_serial() } {
             return false;
         }
-        *sample = ExternalHead { head: source.payload.head, id: source.payload.pose_id };
+        *sample = ExternalHead { head: source.payload.head, id: source.payload.pose_id, passenger: None };
+        if super::passenger_camera::active() {
+            // During a blend with FPP, use the roomscale ledger belonging to
+            // that sample's origin. Movement is suspended while seated.
+            // SAFETY: the mounted player's camera ledger, read by origin.
+            let c = unsafe { super::roomscale_move::cvr_roomscale_camera_consumed_at(sample.head.origin_serial) };
+            let consumed = super::camera_link::Vec2 { x: c.x, y: c.y };
+            sample.passenger = super::passenger_camera::place(cvr_camera::passenger::View::External, &sample.head, consumed);
+        }
         return true;
     }
     // A dormant FPP component may carry an old, still valid label. Use it only when the director is actually blending
@@ -240,6 +249,7 @@ fn external_head_read(sample: &mut ExternalHead, includes_fpp: bool) -> bool {
         return false;
     }
     sample.id = if sequence != 0 { sequence } else { cvr_pose_next_identity() };
+    sample.passenger = super::passenger_camera::place(cvr_camera::passenger::View::External, &sample.head, consumed);
     true
 }
 /// Called inside the native serializer loop, which already holds its lock.
@@ -305,7 +315,10 @@ fn compose_external_main(base: &ExternalViewPose, head: &ExternalHead) -> Option
     let h = &head.head;
     let eye = if ipd_in_world() { cvr_camera_desired_half_ipd() * main_eye_sign() } else { 0.0 };
     let mut orientation = Quat { x: h.ori[0], y: h.ori[1], z: h.ori[2], w: h.ori[3] };
-    let mut position = Vec3 { x: h.pos[0], y: h.pos[1], z: h.pos[2] };
+    // Keep the unmodified sample for pose identity and the compositor. Only
+    // the placed position uses the passenger's seat-relative translation.
+    let [x, y, z] = head.passenger.unwrap_or(h.pos);
+    let mut position = Vec3 { x, y, z };
     // THE TURN PATCHCAMERA LEAVES OUT OF THE VIEW'S BASE STAYS OUT OF THE EXTERNAL CAMERA'S TOO: a player who turned round
     // in the room before the game took the camera (a car's third-person camera blended in as MAIN) looked behind it.
     // The head, rotation and translation, is turned back by it about the room's up (OpenXR +Y) before it is composed.
@@ -358,7 +371,7 @@ fn publish_external_main(address: usize, receipt: &PoseReceipt) {
     let Some(fov) = read::<f32>(address + 0x20) else { return };
     let frame = ExternalSelection {
         main,
-        sample: ExternalHead { head: receipt.payload.head, id: receipt.payload.pose_id },
+        sample: ExternalHead { head: receipt.payload.head, id: receipt.payload.pose_id, passenger: None },
         fov,
         external_view: receipt.payload.external_view,
     };

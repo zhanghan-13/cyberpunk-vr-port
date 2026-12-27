@@ -35,6 +35,40 @@ impl Segment {
 }
 
 static CURRENT: AtomicU64 = AtomicU64::new(0);
+static RIDE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RideStatus {
+    Waiting,
+    Dialogue,
+    Reply,
+    Manual,
+    Ready,
+}
+
+impl RideStatus {
+    fn decode(raw: u64, token: u64) -> Self {
+        if Segment::from_token(token) != Segment::Passenger || (raw >> 8) != (token >> 8) {
+            return Self::Waiting;
+        }
+        match raw as u8 {
+            1 => Self::Dialogue,
+            2 => Self::Reply,
+            3 => Self::Manual,
+            4 => Self::Ready,
+            _ => Self::Waiting,
+        }
+    }
+}
+
+pub fn publish_ride(token: u64, status: RideStatus) {
+    RIDE.store((token & !255) | status as u64, Release);
+}
+
+pub fn ride_status(token: u64) -> RideStatus {
+    RideStatus::decode(RIDE.load(Acquire), token)
+}
 static PENDING: Mutex<Option<(u64, u64)>> = Mutex::new(None);
 
 pub fn current() -> u64 {
@@ -140,6 +174,15 @@ impl MenuKey {
 #[cfg(test)]
 mod tests {
     use super::{Action::*, *};
+
+    #[test]
+    fn ride_availability_does_not_follow_the_player_to_the_next_trip() {
+        let first = 256 + Segment::Passenger as u64;
+        let raw = 256 + RideStatus::Ready as u64;
+        assert_eq!(RideStatus::decode(raw, first), RideStatus::Ready);
+        assert_eq!(RideStatus::decode(raw, first + 512), RideStatus::Waiting);
+        assert_eq!(RideStatus::decode(raw, 256 + Segment::Driver as u64), RideStatus::Waiting);
+    }
 
     #[test]
     fn old_or_repeated_requests_cannot_skip_a_later_segment() {

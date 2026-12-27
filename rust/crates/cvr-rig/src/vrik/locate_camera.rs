@@ -1068,12 +1068,24 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             local_right -= consumed.x * pos_scale;
             local_forward -= consumed.y * pos_scale;
             let p = xr_pose.pos;
-            let residual = av((p[0] - consumed.x) * pos_scale, (-p[2] - consumed.y) * pos_scale, p[1] * pos_scale);
-            if story_pose && !g_isInVehicle && veh_state == 0 && !scene_owned && !cvr_cpp_remote_cam_on()
+            let relative = if g_isInVehicle && g_bdActive.load(Ordering::Relaxed) == 0 && !cvr_cpp_device_cam_active() {
+                super::passenger_camera::place(cvr_camera::passenger::View::FirstPerson, &xr_pose, consumed)
+            } else {
+                None
+            };
+            let [x, y, z] = relative.unwrap_or([p[0] - consumed.x, p[1], p[2] + consumed.y]);
+            let residual = av(x * pos_scale, -z * pos_scale, y * pos_scale);
+            if story_pose && !scene_owned && !cvr_cpp_remote_cam_on()
                 && CyberpunkVR_HeadTranslationInPatch != 0 && CyberpunkVR_BdPushBase != 0 && CyberpunkVR_BdIpdInLocate != 0
                 && CyberpunkVR_BdPushTransform == 1
             {
-                story_head = Some([residual.x, residual.y, residual.z]);
+                if !g_isInVehicle && veh_state == 0 {
+                    story_head = Some(([residual.x, residual.y, residual.z], false));
+                } else if g_isInVehicle && super::workspot_camera::story_camera() {
+                    if let Some([x, y, z]) = super::passenger_camera::place(cvr_camera::passenger::View::Story, &xr_pose, consumed) {
+                        story_head = Some(([x * pos_scale, -z * pos_scale, y * pos_scale], true));
+                    }
+                }
             }
             let delta = compose_view_translation(
                 residual,
@@ -1196,17 +1208,23 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         // Ordinary SceneGate playback bypasses PatchCamera's translation.
         // Use the same pre-IPD centre for MAIN and the existing VRCAM push.
         // The scene keeps its own orientation and pose label throughout.
-        if let Some(head) = story_head.filter(|_| cvr_bd_push_owns_composition()) {
+        if let Some((head, passenger)) = story_head.filter(|_| cvr_bd_push_owns_composition()) {
             let raw = [*pos_fp, *pos_fp.add(1), *pos_fp.add(2)];
             if let Some(yaw) = composition_base_yaw(&camera_q, &xr_pose.ori) {
-                if let Some((base, [x, y, z])) = super::workspot_camera::story(
-                    cvr_roomscale_player_identity(),
-                    xr_pose.origin_serial,
-                    camera_pose_sequence,
-                    g_sceneTier.load(Ordering::Relaxed) == 4,
-                    raw,
-                    head,
-                ) {
+                let placement = if passenger {
+                    // The cabin moves every frame. Never hold its world-space base.
+                    Some((raw, head))
+                } else {
+                    super::workspot_camera::story(
+                        cvr_roomscale_player_identity(),
+                        xr_pose.origin_serial,
+                        camera_pose_sequence,
+                        g_sceneTier.load(Ordering::Relaxed) == 4,
+                        raw,
+                        head,
+                    )
+                };
+                if let Some((base, [x, y, z])) = placement {
                     let lean = rotate_anchor_yaw(av(x, y, z), yaw);
                     for (i, m) in [lean.x, lean.y, lean.z].into_iter().enumerate() {
                         *pos_fp.add(i) = base[i].wrapping_add((m * 131072.0) as i32);
