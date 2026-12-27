@@ -33,14 +33,14 @@ fn in_vehicle() -> bool {
 fn eid(h: &Handle) -> u64 {
     super::melee::entity_id(h)
 }
-/// MountingFacility.Mount with an instant mount into `slot` of `car`.
-fn mount(pl: &Handle, car: &Handle, slot: &str) -> Result<(), String> {
+/// MountingFacility.Mount into a seat of the temporary test car.
+fn mount(pl: &Handle, car: &Handle, slot: &str, instant: bool) -> Result<(), String> {
     let req = super::lobby_ink::new("MountingRequest");
     let data = super::lobby_ink::new("MountEventData");
     if req.is_null() || data.is_null() {
         return Err("no MountingRequest / MountEventData".into());
     }
-    super::menu_rt::hset(&data, "isInstant", 1.0);
+    super::menu_rt::hset(&data, "isInstant", if instant { 1.0 } else { 0.0 });
     if let Some(f) = rt::field(&data, "slotName") {
         // SAFETY: a CName field.
         unsafe { *(f.ptr as *mut u64) = CName::hashed(slot).0 };
@@ -130,7 +130,20 @@ pub(in crate::mechanics) fn dev(word: &str, arg: &str) -> String {
             format!("spawned {new_id} ({record})")
         }
         "mount" if car.is_null() => "no car (spawn one with \"car\" and wait for it)".into(),
-        "mount" => match mount(&pl, &car, "seat_front_left") {
+        // Simulator regression path. The normal probe still mounts
+        // instantly on the driver's side, as before.
+        "mount" if matches!(arg.trim(), "passenger" | "rear" | "driver-animated") => {
+            let slot = match arg.trim() {
+                "driver-animated" => "seat_front_left",
+                "rear" => "seat_back_right",
+                _ => "seat_front_right",
+            };
+            match mount(&pl, &car, slot, false) {
+                Ok(()) => format!("requested {slot}"),
+                Err(e) => format!("failed: {e}"),
+            }
+        }
+        "mount" => match mount(&pl, &car, "seat_front_left", true) {
             Ok(()) => "the driver's seat asked".into(),
             Err(e) => format!("failed: {e}"),
         },
@@ -215,7 +228,7 @@ pub(in crate::mechanics) fn tick() {
                 }
                 return;
             }
-            match mount(&pl, &car, "seat_front_left") {
+            match mount(&pl, &car, "seat_front_left", true) {
                 Ok(()) => log!("[car-hands] the player's mount into the driver's seat asked\n"),
                 Err(e) => {
                     log!("[car-hands] the mount failed: {e}\n");

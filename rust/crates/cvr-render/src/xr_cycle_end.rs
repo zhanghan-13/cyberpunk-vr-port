@@ -255,6 +255,18 @@ unsafe fn cycle_end(c: &CycleEndIn, fence: *mut c_void, depth: &crate::depth_lay
                 layers[end_info.layer_count as usize] = ray;
                 end_info.layer_count += 1;
             }
+        } else if !c.menu_rect_active && !c.curtain_shut && c.menu_blink <= 0.0
+            && !cvr_body::vr_overlay::cvr_vrui_visible() && (end_info.layer_count as usize) < LAYERS
+        {
+            // One view-space caption for both eyes. The optional statistics
+            // quad is independent and the settings panel and ray take priority.
+            let hint = cvr_xr::framegen_overlay::prepare_hint(
+                c.framegen_overlay, c.session, c.view_space, c.device, c.queue,
+            );
+            if !hint.is_null() {
+                layers[end_info.layer_count as usize] = hint;
+                end_info.layer_count += 1;
+            }
         }
         if c.menu_blink > 0.0 || c.curtain_shut {
             end_info.layer_count = 1;

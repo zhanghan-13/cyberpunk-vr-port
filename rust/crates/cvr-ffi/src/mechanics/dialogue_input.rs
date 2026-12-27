@@ -49,6 +49,10 @@ pub(super) fn update(player: &Handle, ready: bool, can_skip: bool) -> bool {
     } else {
         Context::Idle
     };
-    dialogue::publish(context, cvr_body::teleport::now_ms());
+    let now = cvr_body::teleport::now_ms();
+    if context != dialogue::current(now) {
+        cvr_host::vlog!("[comfort] dialogue input={context:?} native_hint={can_skip} time={now}\n");
+    }
+    dialogue::publish(context, now);
     matches!(context, Context::Choices(_))
 }

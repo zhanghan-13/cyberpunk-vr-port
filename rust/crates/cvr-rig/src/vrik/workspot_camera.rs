@@ -1,6 +1,6 @@
 //! Pass only game-thread eligibility to the camera hook. Camera callbacks
 //! never call game scripts or touch the player's transform.
-use cvr_camera::workspot::WorkspotCamera;
+use cvr_camera::workspot::{Mount, Tracking, WorkspotCamera};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
@@ -29,8 +29,29 @@ pub fn publish(workspot: Option<bool>) {
     CAMERA.lock().unwrap_or_else(|e| e.into_inner()).publish(now_ms(), workspot);
 }
 
-pub(super) fn sample(player: usize, origin: u64, pose: u64, tier_four: bool, main: Option<[i32; 3]>) -> Option<[i32; 3]> {
-    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).sample(now_ms(), (player, origin), pose, tier_four, main)
+/// Read the vehicle position only during the brief boarding window. No
+/// script or RTTI calls are made while holding the render thread's lock.
+pub fn boarding() -> bool {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).boarding()
+}
+
+pub fn publish_mount(transition: bool, vehicle: Option<(usize, [f32; 3])>) {
+    let mount = Mount { transition, vehicle };
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).publish_context(now_ms(), Some(false), Some(mount));
+}
+
+pub(super) fn heading(player: usize, origin: u64, current: [f32; 4]) -> [f32; 4] {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).heading(now_ms(), (player, origin), current)
+}
+
+pub(super) fn sample(
+    player: usize, origin: u64, pose: u64, tier_four: bool, main: Option<[i32; 3]>,
+    tracking: Option<Tracking>, delta: [i32; 3],
+) -> Option<([i32; 3], [i32; 3])> {
+    let mut camera = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let base = camera.sample(now_ms(), (player, origin), pose, tier_four, main);
+    let offset = tracking.map_or(delta, |sample| camera.tracked_delta(sample));
+    base.map(|base| (base, offset))
 }
 
 pub(super) fn story(

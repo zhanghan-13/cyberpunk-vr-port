@@ -1091,6 +1091,11 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                             }
                             diag!(CyberpunkVR_DebugBdSceneBaseInPatch += 1);
                         }
+                        if !scene_owned && !cvr_cpp_device_cam_active() && !cvr_cpp_ladder_active() && GetMenuMode() == 0
+                            && (g_bdActive.load(Ordering::Relaxed) == 0 || super::workspot_camera::story_camera())
+                        {
+                            head = super::workspot_camera::heading(current_player, p.origin_serial, head);
+                        }
                         // A DEVICE CAMERA HAS NO BODY HEADING.
                         // For SurveillanceCamera / recon drones / turrets driven by CvrSurveillanceInputAfter,
                         // `g_devCamAimPitch` already carries +1x HMD pitch from the motor, so compose the HMD-free
@@ -1397,6 +1402,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         && cvr_xr_acquire_camera_pose_frame(&mut translation_pose, &mut translation_consumed, core::ptr::null_mut())
                         && translation_pose.valid);
                 let mut anchor = AnchorRecipe::default();
+                let mut seat_tracking = None;
                 if CyberpunkVR_DeltaFromFreshSample != 0 && translation_valid && cvr_camera_anchor_recipe_read(&mut anchor) {
                     let sc = anchor.scale;
                     let consumed = if !orientation_written || written_consumed_known {
@@ -1425,6 +1431,11 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                         cvr_camera_body_anchor_yaw(anchor.model_yaw),
                     );
                     d = [(delta.x * 131072.0) as i32, (delta.y * 131072.0) as i32, (delta.z * 131072.0) as i32];
+                    seat_tracking = Some(cvr_camera::workspot::Tracking {
+                        room: [tp[0] * sc, -tp[2] * sc, tp[1] * sc],
+                        yaw: tracking_yaw,
+                        delta: d,
+                    });
                     if written_pose.valid && written_pose.origin_serial == translation_pose.origin_serial {
                         // Orientation belongs to the published composition; position to this eye's sample.
                         written_pose.pos = translation_pose.pos;
@@ -1449,21 +1460,23 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 // Only the rendered base can be held. Both eyes still use the
                 // live head delta, orientation, pose label and IPD below.
                 native_centre = p;
-                if !g_isInVehicle && veh_state_mount == 0 && !bd_active && !cvr_cpp_device_cam_active()
+                if matches!(veh_state_mount, 0 | 1 | 3 | 4 | 7) && !bd_active && !cvr_cpp_device_cam_active()
                     && !scene_owned && !cvr_cpp_ladder_active() && orientation_written && translation_label_known
                     && CyberpunkVR_VrcamPosFromMain != 3 && CyberpunkVR_VrcamHeadTranslation != 0
                     && CyberpunkVR_HeadTranslationInPatch != 0 && GetMenuMode() == 0
                 {
-                    if let Some(base) = super::workspot_camera::sample(
+                    if let Some((base, offset)) = super::workspot_camera::sample(
                         current_player,
                         written_pose.origin_serial,
                         written_pose_id,
                         g_sceneTier.load(Ordering::Relaxed) == 4,
                         (cam_kind == 1).then_some(body_base_before_vr),
+                        seat_tracking.map(|t| cvr_camera::workspot::Tracking { delta: d, ..t }),
+                        d,
                     ) {
                         view_base = base;
                         for i in 0..3 {
-                            p[i] = base[i].wrapping_add(d[i]);
+                            p[i] = base[i].wrapping_add(offset[i]);
                         }
                     }
                 }

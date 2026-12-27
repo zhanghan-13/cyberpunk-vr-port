@@ -16,8 +16,9 @@
 > (D-pad left), or use B. During a ride or story prompt, hold both clicks for 0.5 s to open
 > settings. To request Skip Ride, hold Menu for 0.6 s or select **Request ride skip** in
 > **Controls → Movement & Comfort** with the trigger. Hold both clicks again to close.
-> Only an unambiguous native ride option can be activated by this request. No queued
-> skips, forced exits or automatic replies. Click and release the right stick to crouch on foot.
+> A persistent passenger hint shows what is available. A request uses a unique Skip Ride
+> option or tries a permitted scene advance. Choices, combat, leaving the vehicle or a timeout
+> stop the advance. The mod never chooses a reply or forces an exit. Tap R3 to crouch on foot.
 > The HUD follows your head in a narrower area by default. Disable **Keep HUD and prompts in view**
 > to use your original layout. Detected seating transitions snap the view. To avoid driving,
 > set a custom map pin on foot and hold Menu twice within 8 s to request travel to a nearby unlocked

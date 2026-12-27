@@ -285,6 +285,7 @@ fn retire_items(items: Vec<RetiredItem>) {
 /// serializes `CreateCommittedResource` calls so a cold channel never spawns 3 concurrent WDDM allocation threads,
 /// and keeps DXGI `QueryVideoMemoryInfo` completely off the Present thread.
 enum WorkerJob {
+    Notice(Arc<crate::caption::notice::Notice>),
     Canvas {
         device: SendDevice,
         width: u32,
@@ -318,6 +319,10 @@ static HUD_WORKER: LazyLock<WorkerState> = LazyLock::new(|| WorkerState {
     last_vram_poll_ms: AtomicU64::new(0),
 });
 
+pub(crate) fn typeset_notice(label: Arc<crate::caption::notice::Notice>) -> bool {
+    enqueue_worker(WorkerJob::Notice(label))
+}
+
 fn enqueue_worker(job: WorkerJob) -> bool {
     if !HUD_WORKER.started.swap(true, AcqRel) {
         let res = std::thread::Builder::new()
@@ -333,6 +338,7 @@ fn enqueue_worker(job: WorkerJob) -> bool {
                         q.pop_front()
                     };
                     match job {
+                        Some(WorkerJob::Notice(label)) => label.typeset(),
                         Some(WorkerJob::Canvas {
                             device,
                             width,

@@ -47,3 +47,13 @@ from settings or with a Menu hold. With multiple replies or no offer, the reques
 should explain what is available. Test a right-stick tap on foot, including with
 the left controller resting out of view. Check that a held grip still owns the gadget.
 Compare centred HUD corners to the original layout by toggling the comfort setting.
+
+Compare the same line with no input and with a fresh L3 + left flick, using
+the debug log's dialogue timestamps. Stop at the first reply prompt. Capture
+both eyes to check the position of the hint independently of the desktop mirror.
+
+In an isolated test save, use the existing developer car probe with
+`mount rear`, `mount passenger` or `mount driver-animated` to request an animated entry.
+Check the `boarding` and `ride` fields of the `comfort` diagnostic, then unmount.
+A stationary test vehicle can verify the HUD and seat state. A real scripted
+trip is required to verify the destination of a native Skip Ride action.

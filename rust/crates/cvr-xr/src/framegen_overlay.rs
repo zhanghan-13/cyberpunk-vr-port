@@ -6,6 +6,9 @@
 //! The C++ class keeps its name and holds one of these (include/Framegen/StatsOverlay.hpp).
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 use core::ffi::c_void;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use cvr_gpu::caption::notice;
 use cvr_body::hud::{cvr_hud_head_yaw, DisplayClock, Follow};
 use cvr_gpu::framegen_core::{
     cvr_framegen_active_backend, cvr_framegen_get_settings, cvr_framegen_metrics_enabled,
@@ -72,8 +75,15 @@ unsafe extern "C" fn metrics_enabled() -> bool {
     cvr_framegen_metrics_enabled()
 }
 
-/// The panel's state (the C++ StatsOverlay's members).
+/// Both quads use the same copy path, with separate swapchains and fences.
 pub struct Overlay {
+    stats: Panel,
+    hint: Panel,
+    last_hint: Option<Arc<notice::Notice>>,
+    retry_after: Option<Instant>,
+}
+
+struct Panel {
     swapchain: xr::Swapchain,
     images: Vec<xr::SwapchainImageD3D12KHR>,
     allocator: Option<ID3D12CommandAllocator>,
@@ -143,9 +153,9 @@ fn reset_follow(f: &mut Follow) {
     f.reset_delay();
 }
 
-impl Overlay {
-    fn new() -> Overlay {
-        Overlay {
+impl Panel {
+    fn new() -> Panel {
+        Panel {
             swapchain: xr::Swapchain::NULL,
             images: Vec::new(),
             allocator: None,
@@ -306,9 +316,9 @@ impl Overlay {
         true
     }
 
-    /// The panel drawn into the acquired image and copied there, every 250 ms.
+    /// Statistics draw every 250 ms. A notice supplies its own pixels once.
     #[cfg(not(test))]
-    unsafe fn refresh(&mut self, queue: &ID3D12CommandQueue, settings: &Settings, now: f64) {
+    unsafe fn refresh(&mut self, queue: &ID3D12CommandQueue, settings: Option<&Settings>, now: f64) {
         if !((now >= self.next_update || self.acquired) && self.completed() >= self.fence_value) {
             return;
         }
@@ -336,8 +346,6 @@ impl Overlay {
             if xrWaitSwapchainImage(self.swapchain, &wait) != xr::Result::SUCCESS {
                 return;
             }
-            let mut stats = Statistics::default();
-            cvr_framegen_statistics(&mut stats);
             let (Some(upload), Some(allocator), Some(list), Some(fence)) =
                 (&self.upload, &self.allocator, &self.list, &self.fence)
             else {
@@ -346,21 +354,24 @@ impl Overlay {
             let mut data: *mut c_void = core::ptr::null_mut();
             let none = D3D12_RANGE { Begin: 0, End: 0 };
             if upload.Map(0, Some(&none), Some(&mut data)).is_ok() {
-                let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-                windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
-                let (w, h) = (self.width as i32, self.height as i32);
-                let mut canvas = Canvas {
-                    pixels: &mut self.pixels,
-                    width: w,
-                    height: h,
-                };
-                draw(
-                    &mut canvas,
-                    settings,
-                    &stats,
-                    (time.wHour as u32, time.wMinute as u32),
-                    cvr_framegen_active_backend(),
-                );
+                if let Some(settings) = settings {
+                    let mut stats = Statistics::default();
+                    cvr_framegen_statistics(&mut stats);
+                    let mut time = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+                    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut time);
+                    let mut canvas = Canvas {
+                        pixels: &mut self.pixels,
+                        width: self.width as i32,
+                        height: self.height as i32,
+                    };
+                    draw(
+                        &mut canvas,
+                        settings,
+                        &stats,
+                        (time.wHour as u32, time.wMinute as u32),
+                        cvr_framegen_active_backend(),
+                    );
+                }
                 for row in 0..self.height as usize {
                     core::ptr::copy_nonoverlapping(
                         self.pixels.as_ptr().add(row * self.width as usize),
@@ -479,7 +490,7 @@ impl Overlay {
         {
             return core::ptr::null();
         }
-        unsafe { self.refresh(queue, &settings, cvr_framegen_now_ms()) };
+        unsafe { self.refresh(queue, Some(&settings), cvr_framegen_now_ms()) };
         if !self.published {
             return core::ptr::null();
         }
@@ -646,9 +657,84 @@ impl Overlay {
     }
 }
 
+/// Place the two-line hint between the objective at 16 degrees and
+/// interaction prompts around 6 degrees. Centre in the headset's own space.
+fn hint_pose() -> (xr::Posef, xr::Extent2Df) {
+    let distance = 1.5;
+    let width = 2.0 * distance * 17.5f32.to_radians().tan();
+    let mut pose = identity();
+    pose.position.y = distance * 10.5f32.to_radians().tan();
+    pose.position.z = -distance;
+    (pose, xr::Extent2Df { width, height: width * notice::HEIGHT as f32 / notice::WIDTH as f32 })
+}
+
+/// # Safety
+/// The same live session, view space, device and queue as the statistics
+/// panel. Called on the XR submission thread only.
+#[cfg(not(test))]
+pub unsafe fn prepare_hint(
+    overlay: *mut Overlay,
+    session: u64,
+    view: u64,
+    device: *mut c_void,
+    queue: *mut c_void,
+) -> *const xr::CompositionLayerBaseHeader {
+    let none = core::ptr::null();
+    let Some(overlay) = (unsafe { overlay.as_mut() }) else { return none };
+    let panel = &mut overlay.hint;
+    let Some(message) = notice::visible() else {
+        if panel.acquired {
+            unsafe { panel.shutdown(false) };
+        }
+        return none;
+    };
+    let Some(device) = (unsafe { ID3D12Device::from_raw_borrowed(&device) }) else { return none };
+    let Some(queue) = (unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) }) else { return none };
+    if session == 0 || view == 0 {
+        return none;
+    }
+    if panel.swapchain == xr::Swapchain::NULL {
+        if overlay.retry_after.is_some_and(|until| Instant::now() < until) {
+            return none;
+        }
+        if !unsafe { panel.create(xr::Session::from_raw(session), device, notice::WIDTH, notice::HEIGHT) } {
+            overlay.retry_after = Some(Instant::now() + Duration::from_secs(3));
+            return none;
+        }
+        overlay.last_hint = None;
+    }
+    if !overlay.last_hint.as_ref().is_some_and(|old| Arc::ptr_eq(old, &message)) {
+        let Some(pixels) = message.pixels() else { return none };
+        panel.pixels.copy_from_slice(pixels);
+        panel.published = false;
+        panel.next_update = 0.0;
+        overlay.last_hint = Some(message);
+    }
+    if !panel.published {
+        unsafe { panel.refresh(queue, None, cvr_framegen_now_ms()) };
+        if !panel.published {
+            return none;
+        }
+    }
+    panel.layer.space = xr::Space::from_raw(view);
+    panel.layer.layer_flags = xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA;
+    panel.layer.sub_image.swapchain = panel.swapchain;
+    panel.layer.sub_image.image_rect.extent = xr::Extent2Di {
+        width: panel.width as i32,
+        height: panel.height as i32,
+    };
+    (panel.layer.pose, panel.layer.size) = hint_pose();
+    (&panel.layer as *const xr::CompositionLayerQuad).cast()
+}
+
 #[no_mangle]
 pub extern "C" fn cvr_xr_framegen_overlay_new() -> *mut Overlay {
-    Box::into_raw(Box::new(Overlay::new()))
+    Box::into_raw(Box::new(Overlay {
+        stats: Panel::new(),
+        hint: Panel::new(),
+        last_hint: None,
+        retry_after: None,
+    }))
 }
 
 /// # Safety
@@ -686,7 +772,7 @@ pub unsafe extern "C" fn cvr_xr_framegen_overlay_prepare(
     let device = unsafe { ID3D12Device::from_raw_borrowed(&device) };
     let queue = unsafe { ID3D12CommandQueue::from_raw_borrowed(&queue) };
     unsafe {
-        overlay.prepare(
+        overlay.stats.prepare(
             xr::Session::from_raw(session),
             xr::Space::from_raw(view),
             device,
@@ -708,6 +794,25 @@ pub unsafe extern "C" fn cvr_xr_framegen_overlay_prepare(
 pub unsafe extern "C" fn cvr_xr_framegen_overlay_shutdown(overlay: *mut Overlay, wait: bool) {
     // SAFETY: the caller's.
     if let Some(overlay) = unsafe { overlay.as_mut() } {
-        unsafe { overlay.shutdown(wait) };
+        unsafe {
+            overlay.hint.shutdown(wait);
+            overlay.stats.shutdown(wait);
+        }
+        overlay.last_hint = None;
+        overlay.retry_after = None;
+        notice::clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn controller_hint_is_above_the_crosshair_below_the_objective_and_centred() {
+        let (pose, size) = super::hint_pose();
+        assert_eq!(pose.position.x, 0.0);
+        let elevation = |y: f32| (y / -pose.position.z).atan().to_degrees();
+        assert!(elevation(pose.position.y - size.height / 2.0) > 8.0);
+        assert!(elevation(pose.position.y + size.height / 2.0) < 13.0);
+        assert!((elevation(pose.position.y) - 10.5).abs() < 0.01);
     }
 }

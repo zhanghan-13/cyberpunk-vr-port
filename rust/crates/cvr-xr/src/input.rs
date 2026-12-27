@@ -329,6 +329,53 @@ pub fn dpad_chord(ctrl: &mut ControllerState, chord: &mut Chord, chord_stick: f3
     }
 }
 
+/// One leftward stroke with L3 held. Only an available dialogue skip gets
+/// the shorter throw. Do not re-arm a held stroke when the prompt changes.
+#[derive(Default)]
+struct DialogueLeft {
+    held: bool,
+    peak: f32,
+    allowed: bool,
+    sent: bool,
+}
+
+impl DialogueLeft {
+    /// Supplement the normal D-pad after it has handled the other directions
+    /// and consumed the look axes. Report once, at release, even for a miss.
+    fn sample(&mut self, [x, y]: [f32; 2], chord_free: bool, can_skip: bool, ctrl: &mut ControllerState, chord: &mut Chord) -> Option<Self> {
+        if !chord_free || !chord.left_stick_clicked || chord.thumbrest_shift || chord.triangle_shift
+            || !x.is_finite() || !y.is_finite() || x >= -0.28
+        {
+            let stroke = core::mem::take(self);
+            return (stroke.peak > 0.0).then_some(stroke);
+        }
+        if -x >= 0.45 && -x > y.abs() {
+            if self.peak == 0.0 {
+                self.allowed = can_skip;
+            }
+            self.peak = self.peak.max(-x);
+        }
+        if self.peak > 0.0 {
+            let horizontal = -x > y.abs() && ctrl.buttons & (XB_DPAD_UP | XB_DPAD_DOWN | XB_DPAD_RIGHT) == 0;
+            if !can_skip || !horizontal {
+                self.held = false;
+            } else if self.allowed && !self.sent && x <= -0.62 {
+                self.held = true;
+            }
+            if self.held {
+                ctrl.buttons |= XB_DPAD_LEFT;
+                chord.dpad_used = true;
+            } else if self.sent && self.allowed {
+                // The hint went away or the hand rolled off axis. Crossing
+                // the native detent again must not also operate the car radio.
+                ctrl.buttons &= !XB_DPAD_LEFT;
+            }
+            self.sent |= ctrl.buttons & XB_DPAD_LEFT != 0;
+        }
+        None
+    }
+}
+
 /// Tracks stick-click ownership latches shared between D-pad emulation and the cyberware chord.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChordLatches {
@@ -390,6 +437,7 @@ pub fn resolve_cyberware_chord(
 /// The deferred L3 (sprint) and the scanner's click: the raw left click's owners (cvr_input::scanner).
 struct ClickOwners {
     comfort: cvr_input::dialogue::StickClicks,
+    dialogue_left: DialogueLeft,
     skip_key: cvr_body::comfort_skip::MenuKey,
     deferred: cvr_input::scanner::DeferredLeftStickClick,
     scanner: cvr_input::scanner::ScannerClick,
@@ -638,6 +686,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let mut owners = CLICKS.lock().unwrap_or_else(|p| p.into_inner());
         let owners = owners.get_or_insert_with(|| ClickOwners {
             comfort: Default::default(),
+            dialogue_left: Default::default(),
             skip_key: Default::default(),
             deferred: Default::default(),
             scanner: Default::default(),
@@ -810,7 +859,14 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         };
         let gadget_claimed_left = lh_sticks && gadget_res.claimed;
         // The click's owner resolved before either chord sees L3.
-        dpad_chord(ctrl, &mut chord, CyberpunkVR_DpadChordStick, scanner_claim, grenade_claim != 0 && !gadget_claimed_left);
+        let direction = [ctrl.right_thumb_x, ctrl.right_thumb_y];
+        let left_free = grenade_claim != 0 && !gadget_claimed_left;
+        dpad_chord(ctrl, &mut chord, CyberpunkVR_DpadChordStick, scanner_claim, left_free);
+        let chord_free = live && clicks[0] && click_active[0] && stick_active[1] && !captured && !clicks[1]
+            && !scanner_claim && left_free && !owners.chords.cyberware_latched && cvr_input_scanner_vision() != 1;
+        if let Some(stroke) = owners.dialogue_left.sample(direction, chord_free, story && context == Context::Skip, ctrl, &mut chord) {
+            log!("[comfort] L3+left peak={:.2} dpad_left={} dialogue_skip_at_start={}\n", stroke.peak, stroke.sent, stroke.allowed);
+        }
         let offhand_weapon = core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) != 0
             || core::ptr::read_volatile(&raw const CyberpunkVR_CarryLeft) != 0;
         let claim = resolve_cyberware_chord(
@@ -1027,6 +1083,55 @@ mod tests {
         assert_eq!(c.buttons, XB_DPAD_LEFT);
         assert!(chord.dpad_used);
         assert_eq!((c.right_thumb_x, c.right_thumb_y), (0.0, 0.0));
+    }
+    #[test]
+    fn a_dialogue_left_flick_is_one_press_until_release() {
+        let mut state = DialogueLeft::default();
+        let mut step = |x, y, can_skip| {
+            let mut c = ControllerState::default();
+            let mut chord = Chord::default();
+            map_hand(&mut c, 0, &hand(0., 0., true), &mut chord);
+            map_hand(&mut c, 1, &hand(x, y, false), &mut chord);
+            dpad_chord(&mut c, &mut chord, 0.90, false, true);
+            let report = state.sample([x, y], true, can_skip, &mut c, &mut chord);
+            assert_eq!((c.right_thumb_x, c.right_thumb_y), (0., 0.));
+            if c.buttons != 0 {
+                assert!(chord.dpad_used);
+            }
+            (c.buttons, report.map(|s| (s.sent, s.allowed)))
+        };
+        assert_eq!(step(-0.59, 0., true), (0, None));
+        for x in [-0.62, -0.59, -0.92, -0.51] {
+            assert_eq!(step(x, 0.42, true), (XB_DPAD_LEFT, None));
+        }
+        assert_eq!(step(-0.97, 0., false), (0, None)); // radio
+        assert_eq!(step(-0.97, 0., true), (0, None)); // next line
+        assert_eq!(step(0., 0., true), (0, Some((true, true))));
+        assert_eq!(step(0., 0., true), (0, None));
+        assert_eq!(step(-0.76, 0., false), (0, None));
+        assert_eq!(step(-0.76, 0., true), (0, None)); // held on entry
+        assert_eq!(step(0., 0., true), (0, Some((false, false))));
+        assert_eq!(step(-0.76, 0., true), (XB_DPAD_LEFT, None));
+    }
+    #[test]
+    fn dialogue_assist_never_steals_another_direction_or_click_owner() {
+        for (x, y, expected) in [
+            (-0.68, 0.71, 0), (-0.63, -0.95, XB_DPAD_DOWN), (-0.36, 0.96, XB_DPAD_UP),
+            (0.76, 0., 0), (0.95, 0., XB_DPAD_RIGHT),
+        ] {
+            let mut c = ControllerState { right_thumb_x: x, right_thumb_y: y, ..Default::default() };
+            let mut chord = Chord { left_stick_clicked: true, ..Default::default() };
+            dpad_chord(&mut c, &mut chord, 0.90, false, true);
+            assert!(DialogueLeft::default().sample([x, y], true, true, &mut c, &mut chord).is_none());
+            assert_eq!(c.buttons, expected);
+        }
+        for (left_click, free) in [(false, true), (true, false)] {
+            let mut c = ControllerState::default();
+            let mut chord = Chord { left_stick_clicked: left_click, ..Default::default() };
+            assert!(DialogueLeft::default().sample([-0.8, 0.], free, true, &mut c, &mut chord).is_none());
+            assert_eq!(c.buttons, 0);
+            assert!(!chord.dpad_used);
+        }
     }
     #[test]
     fn without_the_chord_the_buttons_are_xinputs() {

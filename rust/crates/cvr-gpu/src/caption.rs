@@ -19,6 +19,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 
+pub mod notice;
+
 /// The screen's height the text is laid out at (px).
 pub const SCREEN_HEIGHT: f32 = 2160.0;
 /// The picture's format (Caption::Format).
@@ -97,7 +99,7 @@ impl Caption {
     }
 
     /// The lines set into rows of linear light, the picture's top level.
-    unsafe fn typeset(&mut self) -> Option<Vec<f32>> {
+    unsafe fn typeset(&mut self, image_width: u32) -> Option<Vec<f32>> {
         let t = &self.text;
         let first_line = t.lines.first()?;
         let (mut first, mut last) = (first_line.1, first_line.1);
@@ -107,7 +109,7 @@ impl Caption {
         }
         self.top = first - t.size;
         self.bottom = last + t.size;
-        self.width = (SCREEN_HEIGHT * 16.0 / 9.0).round() as u32;
+        self.width = image_width;
         self.height = (self.bottom - self.top).ceil() as u32;
         let (width, height, top) = (self.width, self.height, self.top);
 
@@ -210,7 +212,7 @@ impl Caption {
         }
         let (device, list) = (device?, list?);
         let started = GetTickCount64();
-        let Some(top) = self.typeset() else {
+        let Some(top) = self.typeset((SCREEN_HEIGHT * 16.0 / 9.0).round() as u32) else {
             self.failed = true;
             log!("[caption] the lines were not set: no caption\n");
             return None;

@@ -10,7 +10,7 @@ use crate::script_call::Value;
 use cvr_body::comfort::{Motion, Route};
 use cvr_body::comfort_skip::{self as input, Segment};
 use cvr_render::cpp_services as live;
-use cvr_settings::live_controls::MOTION_WARNINGS;
+use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD};
 use red4ext_abi::handle::Handle;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -27,14 +27,53 @@ pub(super) struct State {
     announced: bool,
     next_warning: u64,
     fast_forward: Option<(u64, u64)>,
+    ride_vehicle: usize,
+    banner: Option<(&'static str, &'static str)>,
     trip: Option<(u64, comfort_travel::Destination)>,
     last_request: Option<u64>,
+}
+
+/// Keep the skip affordance in the headset even when the base game has no
+/// Skip Ride widget. Distinguish a route skip from advancing a scene beat.
+fn ride_banner(segment: Segment, seated: bool, status: input::RideStatus, advancing: bool, hold: bool)
+    -> Option<(&'static str, &'static str)>
+{
+    use input::RideStatus::*;
+    Some(match segment {
+        Segment::Driver => ("驾驶中 · 车程跳过仅限乘客", "Driving · Skip Ride is for passengers"),
+        Segment::Passenger if !seated => ("正在上车 · 就座后查看车程跳过", "Boarding · Check Skip Ride once seated"),
+        Segment::Passenger if advancing && hold => ("正在请求剧情快进 · 再长按菜单键停止", "Advancing · Hold Menu again to stop"),
+        Segment::Passenger if advancing => ("正在请求剧情快进", "Requesting scene advance"),
+        Segment::Passenger => match status {
+            Ready if hold => ("跳过车程 · 长按菜单键 0.6 秒", "Skip Ride · Hold Menu for 0.6 s"),
+            Ready => ("跳过车程 · 长按双杆打开设置", "Skip Ride · Hold both sticks for settings"),
+            Manual => ("跳过车程 · 请在选项中手动确认", "Skip Ride · Select and confirm in game"),
+            Reply => ("跳过车程 · 请先选择回答", "Skip Ride · Choose a reply first"),
+            Dialogue if hold => ("长按菜单键尝试快进本段 · B 跳一句", "Hold Menu to advance · B skips one line"),
+            Dialogue => ("按 B 跳一句 · 长按双杆查看车程选项", "B skips a line · Hold sticks for settings"),
+            Waiting if hold => ("长按菜单键尝试跳过车程 · 短按暂停", "Hold Menu to try Skip Ride · Tap to pause"),
+            Waiting => ("跳过车程 · 长按双杆查看是否可用", "Hold both sticks to check Skip Ride"),
+        },
+        _ => return None,
+    })
+}
+
+fn same_passenger(owned: usize, current: usize, riding: bool) -> bool {
+    owned != 0 && owned == current && riding
 }
 
 fn say(zh: &str, en: &str) {
     let lang = super::menu_data::language();
     let message = if lang.starts_with("zh") { zh } else { en };
-    super::scanner_hud::say(message);
+    let mut lines = super::menu_ink::wrap_text(message, 42, true);
+    if lines.len() > 2 {
+        // Keep the destination and time limit intact for long station names.
+        lines = vec![lines[0].clone(), lines[1..].join(" ")];
+    }
+    let columns = lines.iter().map(|s| super::menu_ink::display_units(s)).max().unwrap_or(0);
+    if !cvr_gpu::caption::notice::show(lines.join("\n"), columns) {
+        super::scanner_hud::say(message);
+    }
     cvr_host::log!("[comfort] {en}\n");
 }
 
@@ -48,8 +87,8 @@ fn warning() {
 fn ride_hint(offer: comfort_ride::Offer) {
     if offer.direct() {
         say(
-            "可跳过行驶。长按双杆半秒打开设置，点「请求跳过乘车」。",
-            "Skip Ride available. Hold both sticks for 0.5 s for settings and select Request ride skip.",
+            "可跳过行驶。长按双杆半秒打开设置\n点「请求跳过乘车」",
+            "Skip Ride available. Hold both sticks\nfor 0.5 s and select Request ride skip.",
         );
     } else {
         say(
@@ -174,6 +213,8 @@ fn category(motion: Motion, route: Route, tier: i32, driving: bool, prompt: bool
 
 impl State {
     pub(super) fn stop(&mut self) {
+        self.banner = None;
+        cvr_gpu::caption::notice::clear();
         super::dialogue_input::reset();
         self.dialogue = false;
         self.native_skip = false;
@@ -185,6 +226,7 @@ impl State {
 
     fn stop_request(&mut self) {
         self.trip = None;
+        self.ride_vehicle = 0;
         if self.fast_forward.take().is_some() {
             let si = interface();
             if active(&si, 0) == Some(true) && active(&si, 1) == Some(false) {
@@ -231,19 +273,9 @@ impl State {
 
     fn announce(&mut self, player: &Handle, segment: Segment, tier: i32) {
         if segment == Segment::Passenger {
-            if self.ride != comfort_ride::Offer::Absent {
-                ride_hint(self.ride);
-            } else if self.native_skip {
-                say(
-                    "乘车中可按 B 快进台词。出现「跳过行驶阶段」后，按提示跳过车程。",
-                    "Press B to skip a line. Skip Ride is a separate prompt.",
-                );
-            } else {
-                say(
-                    "乘车可能会晕。长按双杆半秒，在设置中查看能否跳过。",
-                    "Motion may cause discomfort. Hold both sticks for 0.5 s to check ride skip availability.",
-                );
-            }
+            // Keep the live ride status in view, including the door-to-seat
+            // transition. It already explains the currently available action.
+            return;
         } else if segment == Segment::Driver {
             say(
                 "驾驶可能会晕。可先停车下车，标点后用快旅代替驾驶。",
@@ -251,8 +283,8 @@ impl State {
             );
         } else if self.native_skip || can_forward(player, segment, tier) {
             say(
-                "这段可能会晕。按住左摇杆，右杆向左拨到底可快进台词，也可按 B。",
-                "Motion may cause discomfort. Hold L3 and push the right stick fully left to skip dialogue, or press B.",
+                "这段可能会晕。按 B 快进当前台词\n或按住左摇杆，右杆向左拨到底",
+                "Motion warning. B skips the current line.\nOr hold L3 and push right stick left.",
             );
         } else {
             warning();
@@ -354,6 +386,16 @@ impl State {
             };
             input::publish_ride(token, status);
         }
+        let vehicle = crate::player_camera_state::cvr_mounted_vehicle_identity();
+        let banner = ride_banner(segment, riding, input::ride_status(token), self.fast_forward.is_some(), SKIP_HOLD.load(Relaxed));
+        if self.banner != banner {
+            self.banner = banner;
+            cvr_host::vlog!("[comfort] ride banner: {segment:?} seated={riding} status={:?}\n", input::ride_status(token));
+            cvr_gpu::caption::notice::pinned(banner.map(|(zh, en)| {
+                let text = if super::menu_data::language().starts_with("zh") { zh } else { en };
+                (text, super::menu_ink::display_units(text))
+            }));
+        }
         let request = input::take(token, now);
         // A ride choice may itself be displayed as a dialogue. Give an
         // explicit passenger request a chance before the generic choice guard.
@@ -422,6 +464,8 @@ impl State {
         if let Some((start, deadline)) = self.fast_forward {
             // Stop only the one bounded request initiated by this mod.
             if request
+                || (self.ride_vehicle != 0 && (!same_passenger(self.ride_vehicle, vehicle, riding)
+                    || super::teleport::external_camera() || live::cvr_cpp_is_driving()))
                 || now >= deadline
                 || !ready
                 || !choices_clear(player)
@@ -432,6 +476,7 @@ impl State {
                 self.stop();
             } else if now >= start + 150 && active(&interface(), 0) != Some(true) {
                 self.fast_forward = None;
+                self.ride_vehicle = 0;
             }
             return;
         }
@@ -478,25 +523,34 @@ impl State {
         match segment {
             Segment::Travel => self.confirm_trip(player, now),
             Segment::Driver => self.announce(player, segment, tier),
-            Segment::Passenger => {
-                if riding && self.native_skip {
-                    say(
-                        "暂时不能跳过整段车程。按 B 只快进台词，短按菜单键可暂停。",
-                        "No ride skip yet. B skips dialogue only. Tap Menu to pause.",
-                    );
-                } else {
-                    no_ride_skip();
-                }
-            }
+            Segment::Passenger if !riding || vehicle == 0 => no_ride_skip(),
             _ if can_forward(player, segment, tier) => {
+                // With no named Skip Ride choice, request the scene system's
+                // regular fast-forward. Never force a quest flag or choose a
+                // line. Stop at the next decision, transfer or locked beat.
+                let ride = segment == Segment::Passenger;
                 let si = interface();
-                if m::<()>(&si, "FastForwardingActivate", &[Value::Int32(0)]).is_ok() {
-                    self.fast_forward = Some((now, now + 1600));
-                    cvr_host::log!("[comfort] requested one scene fast forward\n");
+                if ride && (!same_passenger(vehicle, crate::player_camera_state::cvr_mounted_vehicle_identity(),
+                        crate::player_camera_state::passenger_seat(player))
+                    || comfort_ride::observe(player) != comfort_ride::Offer::Absent)
+                {
+                    no_ride_skip();
+                } else if m::<()>(&si, "FastForwardingActivate", &[Value::Int32(0)]).is_ok() {
+                    self.ride_vehicle = if ride { vehicle } else { 0 };
+                    self.fast_forward = Some((now, now + if ride { 8000 } else { 1600 }));
+                    cvr_host::log!("[comfort] requested one scene fast forward in {segment:?}\n");
+                    if ride {
+                        say("已请求快进本段，遇到选择会停止", "Scene advance requested. Stops at choices.");
+                    }
                 } else {
                     warning();
                 }
             }
+            Segment::Passenger if self.native_skip => say(
+                "当前车程不能整段跳过 · B 可跳一句",
+                "No ride skip here. B skips a line.",
+            ),
+            Segment::Passenger => no_ride_skip(),
             _ => warning(),
         }
     }
@@ -505,6 +559,29 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ride_hints_follow_availability_and_leave_with_the_vehicle() {
+        use input::RideStatus::*;
+        let text = |s, status, hold| ride_banner(s, true, status, false, hold);
+        assert!(text(Segment::Travel, Ready, true).is_none());
+        assert!(text(Segment::Scene, Dialogue, true).is_none());
+        assert!(text(Segment::Passenger, Ready, true).unwrap().0.contains("0.6"));
+        assert!(!text(Segment::Passenger, Ready, false).unwrap().0.contains("菜单键"));
+        assert!(text(Segment::Passenger, Reply, true).unwrap().0.contains("回答"));
+        assert!(text(Segment::Passenger, Waiting, true).unwrap().0.contains("尝试"));
+        assert!(text(Segment::Passenger, Dialogue, true).unwrap().0.contains("本段"));
+        assert!(text(Segment::Driver, Ready, true).unwrap().0.contains("仅限乘客"));
+        assert!(ride_banner(Segment::Passenger, false, Ready, false, true).unwrap().0.contains("上车"));
+    }
+
+    #[test]
+    fn advancing_a_ride_requires_the_same_live_passenger_seat() {
+        assert!(same_passenger(42, 42, true));
+        assert!(!same_passenger(0, 0, true));
+        assert!(!same_passenger(42, 43, true));
+        assert!(!same_passenger(42, 42, false));
+    }
 
     #[test]
     fn a_ride_or_controlled_scene_never_offers_blind_fast_travel() {

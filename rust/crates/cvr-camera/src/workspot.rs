@@ -8,7 +8,27 @@ const UNITS: f64 = 131_072.0;
 const STALE_MS: u64 = 250;
 const WATCH_MS: u64 = 1_500;
 const MAX_HOLD_MS: u64 = 2_400;
+// A car can take four seconds to cross the cabin. Keep the longer
+// window only while we have an actual stationary vehicle to follow.
+const BOARDING_MS: u64 = 4_600;
 const QUIET_MS: u64 = 220;
+
+/// Vehicle facts from the game thread. The car's own position (not V's
+/// moving body) lets a departure cancel a hold before a camera settles.
+#[derive(Clone, Copy, Debug)]
+pub struct Mount {
+    pub transition: bool,
+    pub vehicle: Option<(usize, [f32; 3])>,
+}
+
+/// A physical XR position in room axes (right, forward, up) and the
+/// corresponding world-space delta including all calibration offsets.
+#[derive(Clone, Copy)]
+pub struct Tracking {
+    pub room: [f32; 3],
+    pub yaw: f32,
+    pub delta: Position,
+}
 
 fn beyond(a: Position, b: Position, metres: f64) -> bool {
     let d = |i: usize| a[i] as f64 - b[i] as f64;
@@ -34,6 +54,7 @@ enum Phase {
     Idle,
     Watching { since: u64, standing: Position },
     Holding(Hold),
+    Boarding { hold: Hold, vehicle: Option<(usize, [f32; 3])> },
     Seated(Position),
 }
 
@@ -50,6 +71,10 @@ impl Phase {
 #[derive(Default)]
 pub struct WorkspotCamera {
     signal: Option<(u64, bool)>,
+    mount: Option<Mount>,
+    last_mount: Option<u64>,
+    at_door: Option<Tracking>,
+    before_turn: Option<(u64, [f32; 4])>,
     source: (usize, u64),
     main: Option<(u64, Position)>,
     examined: Position,
@@ -65,10 +90,57 @@ pub struct WorkspotCamera {
 impl WorkspotCamera {
     /// None means that ownership was lost. Reacquiring it starts with a clean baseline.
     pub fn publish(&mut self, now: u64, workspot: Option<bool>) {
+        self.publish_context(now, workspot, None);
+    }
+
+    pub fn publish_context(&mut self, now: u64, workspot: Option<bool>, mount: Option<Mount>) {
         if workspot.is_none() || self.signal.is_some_and(|(time, _)| now.saturating_sub(time) > STALE_MS) {
             *self = Self::default();
         }
         self.signal = workspot.map(|v| (now, v));
+        self.mount = mount.filter(|_| workspot.is_some());
+    }
+
+    pub fn boarding(&self) -> bool {
+        matches!(self.phase, Phase::Boarding { .. })
+    }
+
+    /// The game rotates the camera toward the dashboard while getting in.
+    /// Cache only the game basis. The fresh headset quaternion is composed
+    /// by the caller on every frame, including the frames held at the door.
+    pub fn heading(&mut self, now: u64, source: (usize, u64), current: [f32; 4]) -> [f32; 4] {
+        if source.0 == 0 || source != self.source
+            || self.signal.is_none_or(|(t, _)| now.saturating_sub(t) > STALE_MS)
+            || now.saturating_sub(self.frame_at) > STALE_MS
+        {
+            self.before_turn = None;
+            return current;
+        }
+        if self.boarding() || (self.mount.is_some() && self.last_mount.is_none()) {
+            if let Some((time, heading)) = self.before_turn {
+                if now.saturating_sub(time) <= BOARDING_MS + STALE_MS {
+                    return heading;
+                }
+            }
+        } else if self.mount.is_none() && current.iter().all(|q| q.is_finite()) {
+            self.before_turn = Some((now, current));
+        } else {
+            self.before_turn = None;
+        }
+        current
+    }
+
+    /// Keep the pre-entry calibration and heading while the engine blends
+    /// into its vehicle offsets. Only real motion in the room moves the eye.
+    pub fn tracked_delta(&mut self, current: Tracking) -> Position {
+        if !self.boarding() {
+            self.at_door = (self.mount.is_none() && self.last_mount.is_none()).then_some(current);
+            return current.delta;
+        }
+        let origin = self.at_door.get_or_insert(current);
+        let [x, y, z] = std::array::from_fn(|i| current.room[i] - origin.room[i]);
+        let lean = crate::anchor::rotate_anchor_yaw(crate::anchor::av(x, y, z), origin.yaw);
+        std::array::from_fn(|i| origin.delta[i].wrapping_add(([lean.x, lean.y, lean.z][i] * UNITS as f32) as i32))
     }
 
     /// The two camera jobs can arrive in either order. Only MAIN supplies a
@@ -99,6 +171,13 @@ impl WorkspotCamera {
         head: [f32; 3],
     ) -> Option<(Position, [f32; 3])> {
         let held = self.observe(now, source, frame, tier_four, Some(base));
+        if self.boarding() && self.at_door.is_some() && head.iter().all(|v| v.is_finite()) {
+            let delta = self.tracked_delta(Tracking { room: head, yaw: 0., delta: [0; 3] });
+            return held.map(|anchor| (std::array::from_fn(|i| anchor[i].wrapping_add(delta[i])), [0.; 3]));
+        }
+        if !self.boarding() {
+            self.at_door = None;
+        }
         if !head.iter().all(|v| v.is_finite()) || (held.is_none() && !matches!(self.phase, Phase::Seated(_))) {
             self.story_head = None;
             return None;
@@ -130,7 +209,12 @@ impl WorkspotCamera {
             self.frame_at = now;
             self.workspot = workspot;
             self.tier_four = tier_four;
-            self.phase = main.filter(|_| workspot).map_or(Phase::Idle, Phase::Seated);
+            // A save loaded while seated, a recenter or a new player is not
+            // a boarding edge. Never reuse an old world-space anchor.
+            self.last_mount = self.mount.map(|_| now);
+            self.at_door = None;
+            self.before_turn = None;
+            self.phase = main.filter(|_| workspot && self.mount.is_none()).map_or(Phase::Idle, Phase::Seated);
             self.decision = None;
             return None;
         }
@@ -151,6 +235,27 @@ impl WorkspotCamera {
     }
 
     fn advance(&mut self, now: u64, last: Position, p: Position, workspot: bool, tier_four: bool) -> Option<Position> {
+        if let Some(mount) = self.mount {
+            if self.last_mount.replace(now).is_none() {
+                // A scene can report Transition, a real seat or Scene first.
+                // Preserve a workspot hold that started before the mount.
+                let Phase::Holding(hold) = self.phase.hold(now, last, false) else { return None };
+                self.phase = Phase::Boarding { hold, vehicle: mount.vehicle };
+            }
+            return self.board(now, p, mount);
+        }
+        if let Some(at) = self.last_mount {
+            // The mount and PSM flags may briefly disagree during a handoff.
+            // Exiting a car must never arm another ride at the same door.
+            if now.saturating_sub(at) <= 120 && self.boarding() {
+                return self.board(now, p, Mount { transition: true, vehicle: None });
+            }
+            self.phase = Phase::Idle;
+            if now.saturating_sub(at) >= STALE_MS {
+                self.last_mount = None;
+            }
+            return None;
+        }
         // A cut, fast travel or a new camera must pass through immediately.
         if beyond(last, p, 0.85) {
             self.phase = Phase::Idle;
@@ -209,6 +314,29 @@ impl WorkspotCamera {
         self.phase = Phase::Holding(h);
         Some(h.anchor)
     }
+
+    fn board(&mut self, now: u64, p: Position, mount: Mount) -> Option<Position> {
+        let Phase::Boarding { hold: mut h, vehicle } = self.phase else { return None };
+        let departed = vehicle.zip(mount.vehicle).is_some_and(|((a, from), (b, to))| {
+            a != b || from.into_iter().zip(to).map(|(x, y)| (x - y).powi(2)).sum::<f32>() > 0.08_f32.powi(2)
+        });
+        let age = now.saturating_sub(h.since);
+        if mount.transition || beyond(h.reference, p, 0.02) {
+            h.reference = p;
+            h.quiet_at = now;
+        }
+        // A quiet pause at the door is not yet a seat. After the actual
+        // handoff allow the native camera to settle before one cut to it.
+        let settled = !mount.transition && age >= 400 && now.saturating_sub(h.quiet_at) >= QUIET_MS
+            && (beyond(h.anchor, p, 0.045) || age >= 1_100);
+        let limit = if mount.vehicle.is_some() { BOARDING_MS } else { MAX_HOLD_MS };
+        if departed || settled || age >= limit || beyond(h.anchor, p, 3.0) {
+            self.phase = Phase::Idle;
+            return None;
+        }
+        self.phase = Phase::Boarding { hold: h, vehicle: vehicle.or(mount.vehicle) };
+        Some(h.anchor)
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +350,126 @@ mod tests {
     fn tick(s: &mut WorkspotCamera, now: u64, p: Position, inside: bool, tier: bool) -> Option<Position> {
         s.publish(now, Some(inside));
         s.sample(now, PLAYER, now + 1, tier, Some(p))
+    }
+
+    fn car(s: &mut WorkspotCamera, now: u64, transition: bool, x: f32) {
+        let vehicle = Some((42, [x, 0., 0.]));
+        s.publish_context(now, Some(false), Some(Mount { transition, vehicle }));
+    }
+
+    #[test]
+    fn boarding_waits_through_the_door_pause_then_cuts_once_for_both_eyes() {
+        for main_first in [true, false] {
+            let mut s = WorkspotCamera::default();
+            tick(&mut s, 0, STAND, false, false);
+            for t in [10, 140, 300, 500, 690, 830, 1000, 1180, 1330, 1500] {
+                car(&mut s, t, t < 1000, 0.);
+                let p = if t < 830 { STAND } else { SEAT };
+                let a = s.sample(t, PLAYER, t, false, main_first.then_some(p));
+                let b = s.sample(t, PLAYER, t, false, (!main_first).then_some(p));
+                assert_eq!(a, b);
+                // A VRCAM-first frame observes the last MAIN one frame later.
+                assert_eq!(a, (t < if main_first { 1180 } else { 1330 }).then_some(STAND));
+            }
+            car(&mut s, 1620, true, 0.);
+            assert_eq!(s.sample(1620, PLAYER, 1620, true, Some(STAND)), None);
+        }
+    }
+
+    #[test]
+    fn scripted_boarding_without_a_transition_flag_keeps_tracking_and_cuts_once() {
+        let mut s = WorkspotCamera::default();
+        tick(&mut s, 0, STAND, false, false);
+        let head = [0.25, -0.5, 0.125];
+        car(&mut s, 10, false, 0.);
+        assert_eq!(s.story(10, PLAYER, 10, true, SEAT, head), Some((STAND, [0.; 3])));
+        car(&mut s, 210, false, 0.);
+        assert_eq!(s.story(210, PLAYER, 210, true, SEAT, [0.375, -0.5, 0.125]), Some((STAND, [0.125, 0., 0.])));
+        car(&mut s, 410, false, 0.);
+        assert!(s.story(410, PLAYER, 410, true, SEAT, head).is_none());
+        car(&mut s, 550, false, 1.);
+        assert!(s.story(550, PLAYER, 550, true, STAND, head).is_none());
+    }
+
+    #[test]
+    fn vehicle_auto_turn_is_held_only_until_seated_and_never_across_recentering() {
+        let mut s = WorkspotCamera::default();
+        let door = [0., 0., 0., 1.];
+        let dashboard = [0., 0., 1., 0.];
+        tick(&mut s, 0, STAND, false, false);
+        assert_eq!(s.heading(0, PLAYER, door), door);
+        for t in [10, 150, 301, 471, 602] {
+            car(&mut s, t, t <= 301, 0.);
+            assert_eq!(s.heading(t, PLAYER, dashboard), door);
+            s.sample(t, PLAYER, t, false, Some(SEAT));
+        }
+        assert!(!s.boarding());
+        assert_eq!(s.heading(610, PLAYER, dashboard), dashboard);
+        assert_eq!(s.heading(611, (PLAYER.0, PLAYER.1 + 1), dashboard), dashboard);
+    }
+
+    #[test]
+    fn long_vehicle_entry_can_outlast_a_chair_but_still_times_out() {
+        let mut s = WorkspotCamera::default();
+        tick(&mut s, 0, STAND, false, false);
+        for t in (10..=4810).step_by(100) {
+            car(&mut s, t, true, 0.);
+            assert_eq!(s.sample(t, PLAYER, t, false, Some(SEAT)), (t < 4610).then_some(STAND));
+        }
+    }
+
+    #[test]
+    fn cabin_offset_and_heading_blends_cannot_move_a_stationary_head_at_the_door() {
+        let mut s = WorkspotCamera::default();
+        tick(&mut s, 0, STAND, false, false);
+        let before = Tracking { room: [0.5, 0., 0.], yaw: 0., delta: [10, 20, 30] };
+        s.tracked_delta(before);
+        car(&mut s, 10, true, 0.);
+        assert_eq!(s.sample(10, PLAYER, 10, false, Some(SEAT)), Some(STAND));
+        let after = Tracking { yaw: 1.5, delta: [50000, 100, 200], ..before };
+        assert_eq!(s.tracked_delta(after), before.delta);
+        let leaned = Tracking { room: [0.625, 0., 0.], ..after };
+        assert_eq!(s.tracked_delta(leaned), [16394, 20, 30]);
+        car(&mut s, 100, false, 0.);
+        let placed = s.story(100, PLAYER, 100, true, SEAT, leaned.room).unwrap();
+        assert_eq!(placed, ([STAND[0] + 16394, STAND[1] + 20, STAND[2] + 30], [0.; 3]));
+        car(&mut s, 200, false, 0.1);
+        assert_eq!(s.sample(200, PLAYER, 200, false, Some(SEAT)), None);
+        assert_eq!(s.tracked_delta(after), after.delta);
+    }
+
+    #[test]
+    fn mounting_mid_workspot_preserves_the_anchor_until_the_car_moves() {
+        let mut s = WorkspotCamera::default();
+        tick(&mut s, 0, STAND, false, false);
+        assert_eq!(tick(&mut s, 30, SEAT, true, true), Some(STAND));
+        car(&mut s, 90, true, 1.);
+        assert_eq!(s.sample(90, PLAYER, 90, true, Some(SEAT)), Some(STAND));
+        assert_eq!(tick(&mut s, 120, SEAT, false, true), Some(STAND));
+        car(&mut s, 170, false, 1.03);
+        assert_eq!(s.sample(170, PLAYER, 170, true, Some(SEAT)), Some(STAND));
+        car(&mut s, 210, false, 1.10);
+        assert_eq!(s.sample(210, PLAYER, 210, true, Some(SEAT)), None);
+        assert!(!s.boarding());
+        car(&mut s, 250, false, 1.25);
+        assert_eq!(s.sample(250, PLAYER, 250, true, Some(STAND)), None);
+    }
+
+    #[test]
+    fn loading_or_recentering_in_a_car_never_starts_a_hold_and_a_stuck_transition_expires() {
+        let mut s = WorkspotCamera::default();
+        car(&mut s, 10, false, 0.);
+        assert_eq!(s.sample(10, PLAYER, 10, false, Some(SEAT)), None);
+        car(&mut s, 80, true, 0.);
+        assert_eq!(s.sample(80, PLAYER, 80, true, Some(STAND)), None);
+        s.publish(90, None);
+        tick(&mut s, 100, STAND, false, false);
+        for t in (110..=2810).step_by(100) {
+            s.publish_context(t, Some(false), Some(Mount { transition: true, vehicle: None }));
+            assert_eq!(s.sample(t, PLAYER, t, true, Some(SEAT)), (t < 2510).then_some(STAND));
+        }
+        car(&mut s, 2880, true, 0.);
+        assert_eq!(s.sample(2880, (PLAYER.0, 3), 2880, true, Some(SEAT)), None);
     }
 
     #[test]

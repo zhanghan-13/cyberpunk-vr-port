@@ -86,6 +86,7 @@ if __name__ == "__main__":
         check_input(args.input_dir)
     if not args.wiring_only:
         cargo("-p", "cvr-body", "-p", "cvr-xr", "-p", "cvr-settings", "-p", "cvr-rig", "-p", "cvr-input", "-p", "cvr-camera", "--lib", "--")
+        cargo("-p", "cvr-gpu", "--lib", "--", "caption::notice::tests")
         cargo("-p", "cvr-body", "--test", "comfort_teleport", "--")
         cargo("-p", "cvr-render", "--lib", "--", "teleport")
         cargo("-p", "cvr-ffi", "--features", "plugin,vrik", "--lib", "--", "comfort_")

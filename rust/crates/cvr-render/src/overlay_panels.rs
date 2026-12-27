@@ -2983,14 +2983,14 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             }
             ui::end_disabled();
             if segment == Segment::Passenger {
-                ui::tooltip(c"Request Skip Ride here when available. Hold both sticks for 0.5 s for settings. Use B for dialogue.");
+                ui::tooltip(c"Try Skip Ride or an allowed scene advance. Stops at replies. B skips one line.");
                 use comfort_skip::RideStatus;
                 let description = match comfort_skip::ride_status(token) {
                     RideStatus::Ready => c"Skip Ride available. Select Request ride skip.",
                     RideStatus::Manual => c"Select Skip Ride in the game and follow the confirmation prompt.",
                     RideStatus::Reply => c"Choose a reply first. Move the stick, release, then press A or X.",
-                    RideStatus::Dialogue => c"B skips a line. No ride skip detected yet.",
-                    RideStatus::Waiting => c"No ride skip detected yet. Tap Menu to pause.",
+                    RideStatus::Dialogue => c"B skips one line. Request ride skip to try advancing this section.",
+                    RideStatus::Waiting => c"No full ride skip yet. Try advancing this section or tap Menu to pause.",
                 };
                 ui::text_wrapped(description, &[]);
             } else {

@@ -850,6 +850,9 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             } else {
                 scene_comfort_stop();
             }
+            if !scene_owned && !cvr_cpp_device_cam_active() && super::workspot_camera::story_camera() {
+                head = super::workspot_camera::heading(owner, xr_pose.origin_serial, head);
+            }
             let mut tmp = mul_quat(head, xr_game);
             normalize_quat(&mut tmp);
             camera_q = tmp;
@@ -1079,12 +1082,14 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 && CyberpunkVR_HeadTranslationInPatch != 0 && CyberpunkVR_BdPushBase != 0 && CyberpunkVR_BdIpdInLocate != 0
                 && CyberpunkVR_BdPushTransform == 1
             {
-                if !g_isInVehicle && veh_state == 0 {
-                    story_head = Some(([residual.x, residual.y, residual.z], false));
-                } else if g_isInVehicle && super::workspot_camera::story_camera() {
-                    if let Some([x, y, z]) = super::passenger_camera::place(cvr_camera::passenger::View::Story, &xr_pose, consumed) {
-                        story_head = Some(([x * pos_scale, -z * pos_scale, y * pos_scale], true));
-                    }
+                if matches!(veh_state, 0 | 1 | 3 | 4 | 7) && super::workspot_camera::story_camera() {
+                    let passenger = if g_isInVehicle {
+                        super::passenger_camera::place(cvr_camera::passenger::View::Story, &xr_pose, consumed)
+                            .map(|[x, y, z]| [x * pos_scale, -z * pos_scale, y * pos_scale])
+                    } else {
+                        None
+                    };
+                    story_head = Some(([p[0] * pos_scale, -p[2] * pos_scale, p[1] * pos_scale], passenger));
                 }
             }
             let delta = compose_view_translation(
@@ -1211,19 +1216,16 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         if let Some((head, passenger)) = story_head.filter(|_| cvr_bd_push_owns_composition()) {
             let raw = [*pos_fp, *pos_fp.add(1), *pos_fp.add(2)];
             if let Some(yaw) = composition_base_yaw(&camera_q, &xr_pose.ori) {
-                let placement = if passenger {
-                    // The cabin moves every frame. Never hold its world-space base.
-                    Some((raw, head))
-                } else {
-                    super::workspot_camera::story(
-                        cvr_roomscale_player_identity(),
-                        xr_pose.origin_serial,
-                        camera_pose_sequence,
-                        g_sceneTier.load(Ordering::Relaxed) == 4,
-                        raw,
-                        head,
-                    )
-                };
+                // Allow the entry hold to survive a switch to the scripted
+                // lens. After that cut the cabin follows the native seat.
+                let placement = super::workspot_camera::story(
+                    cvr_roomscale_player_identity(),
+                    xr_pose.origin_serial,
+                    camera_pose_sequence,
+                    g_sceneTier.load(Ordering::Relaxed) == 4,
+                    raw,
+                    head,
+                ).or_else(|| passenger.map(|lean| (raw, lean)));
                 if let Some((base, [x, y, z])) = placement {
                     let lean = rotate_anchor_yaw(av(x, y, z), yaw);
                     for (i, m) in [lean.x, lean.y, lean.z].into_iter().enumerate() {

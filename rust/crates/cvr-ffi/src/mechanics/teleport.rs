@@ -67,11 +67,10 @@ pub(super) fn external_camera() -> bool {
         || ((live::cvr_cpp_braindance_active() || live::cvr_cpp_device_cam_active()) && !workspot_camera::story_camera())
 }
 
-fn camera_context(player: &Handle, motion: Motion) -> Option<bool> {
+fn camera_context(player: &Handle, motion: Motion) -> Option<(bool, i32)> {
     use std::sync::atomic::Ordering::Relaxed;
     if !cvr_settings::live_controls::WORKSPOT_SNAP.load(Relaxed)
         || motion.native_only
-        || motion.vehicle
         || motion.traversal
         || motion.in_water
         || motion.ladder
@@ -93,17 +92,24 @@ fn camera_context(player: &Handle, motion: Motion) -> Option<bool> {
         return None;
     }
     let read = |field| boards::get::<i32>(&board, "GetInt", boards::cached_field("PlayerStateMachine", field).ok()?).ok();
-    if read("Vehicle")? != 0 || read("Takedown")? != 0 {
+    if read("Takedown")? != 0 {
         return None;
     }
+    let vehicle = read("Vehicle")?;
+    if motion.vehicle || vehicle != 0 {
+        // The mount, PSM transition and script handoff need not arrive
+        // together. Exclude combat, turret and unknown camera states.
+        let vehicle = if vehicle == 0 { live::cvr_cpp_pose_vehicle_state() } else { vehicle };
+        return matches!(vehicle, 0 | 1 | 3 | 4 | 7).then_some((false, vehicle));
+    }
     if read("IsInWorkspot") == Some(1) || motion.loco == 9 {
-        return Some(true);
+        return Some((true, 0));
     }
     let system = game_system("GetWorkspotSystem");
     if system.is_null() {
         return None;
     }
-    belt::m::<bool>(&system, "IsActorInWorkspot", &[Value::Handle(player)]).ok()
+    belt::m::<bool>(&system, "IsActorInWorkspot", &[Value::Handle(player)]).ok().map(|inside| (inside, 0))
 }
 
 fn route(state: &mut State, player: &Handle, now: u64) -> Route {
@@ -113,6 +119,7 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
         state.workspot = None;
         super::dialogue_input::reset();
         cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
+        cvr_gpu::caption::notice::clear();
         state.skip = Default::default();
         return Route::Off;
     }
@@ -161,12 +168,24 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
         water_known,
     };
     let next = state.router.update(now, motion);
-    let workspot = camera_context(player, motion);
+    let camera = camera_context(player, motion);
+    let workspot = camera.map(|(inside, _)| inside);
     if state.workspot != workspot && (state.workspot == Some(true) || workspot == Some(true)) {
         cvr_host::log!("[comfort] workspot={workspot:?} tier={tier} loco={loco}\n");
     }
     state.workspot = workspot;
-    workspot_camera::publish(workspot);
+    if let Some((_, vehicle)) = camera.filter(|&(_, v)| motion.vehicle || v != 0) {
+        let id = crate::player_camera_state::cvr_mounted_vehicle_identity();
+        let car = if id != 0 && workspot_camera::boarding() {
+            let mounted = super::menu_data::mounted();
+            (mounted.instance as usize == id).then(|| position(&mounted)).flatten().map(|p| (id, p))
+        } else {
+            None
+        };
+        workspot_camera::publish_mount(id == 0 || matches!(vehicle, 0 | 4), car);
+    } else {
+        workspot_camera::publish(workspot);
+    }
     state.skip.update(player, motion, next, tier, now);
     if next != comfort::route() {
         cvr_host::log!(
@@ -351,6 +370,10 @@ pub(super) fn status() -> String {
     let info = serde_json::json!({
         "route": format!("{:?}", comfort::route()),
         "tracking": tracking_live(),
+        "dialogue": format!("{:?}", cvr_input::dialogue::current(teleport::now_ms())),
+        "settingsVisible": cvr_body::vr_overlay::cvr_vrui_visible(),
+        "boarding": workspot_camera::boarding(),
+        "ride": format!("{:?}", cvr_body::comfort_skip::ride_status(cvr_body::comfort_skip::current())),
         "stick": input.stick, "mode": cvr_settings::lc!(xrMovementSpeedMode),
         "gesture": format!("{:?}", input.kind),
         "position": at, "target": requested, "preview": preview, "accepted": accepted,
@@ -455,6 +478,7 @@ pub(super) fn tick() {
     let player = belt::player();
     let id = player.instance as usize;
     if id != state.player {
+        cvr_gpu::caption::notice::clear();
         workspot_camera::publish(None);
         super::dialogue_input::reset();
         cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
