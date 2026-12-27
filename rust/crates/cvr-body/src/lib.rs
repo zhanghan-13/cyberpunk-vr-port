@@ -33,6 +33,7 @@ pub mod reacquire;
 pub mod roomscale;
 pub mod swim;
 pub mod teleport;
+pub mod teleport_aim;
 pub mod teleport_ground;
 pub mod teleport_water;
 pub mod tracked_yaw;

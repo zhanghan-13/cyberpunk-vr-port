@@ -2916,12 +2916,37 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             b"Fixed\0Analog\0Comfort teleport\0\0",
         );
         ui::tooltip(
-            c"Teleport relative to the headset. Release to move, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. All gameplay stays in VR, including vehicles.",
+            c"Release to teleport on green, click to cancel.\nHold Jump to vault. Push the turn stick up for a short step.\nIn water use the turn stick up/down for depth. All gameplay stays in VR, including vehicles.",
         );
         if st.xrMovementSpeedMode == 2 {
             use cvr_body::comfort_skip::{self, Segment};
-            use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD};
+            use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD, TELEPORT_HAND_AIM, TELEPORT_RANGE_M};
             use std::sync::atomic::Ordering::Relaxed;
+            let mut aim = i32::from(TELEPORT_HAND_AIM.load(Relaxed));
+            if ui::combo_z(c"Teleport aim", &mut aim, b"Move stick (360 degrees)\0Point with controller\0\0") {
+                TELEPORT_HAND_AIM.store(aim == 1, Relaxed);
+                changed = true;
+            }
+            ui::tooltip(c"Push the move stick forward and aim with that hand. Tilt down for a closer target. Pull back to cancel.\nStick mode uses head-relative direction and stick travel.");
+            if aim == 1 {
+                let mut range = TELEPORT_RANGE_M.load(Relaxed);
+                if ui::slider_int_fmt(c"Pointer range limit", &mut range, 2, 12, c"%d m") {
+                    TELEPORT_RANGE_M.store(range.clamp(2, 12), Relaxed);
+                    changed = true;
+                }
+            }
+            // Expose the existing camera offset here too. Avoid quantising a
+            // calibrated value unless the user actually moves this slider.
+            let mut cm = (100.0 * st.xrHeadOffsetZ).round() as i32;
+            if ui::slider_int_fmt(c"Seated eye height offset", &mut cm, -50, 50, c"%d cm") {
+                st.xrHeadOffsetZ = cm.clamp(-50, 50) as f32 / 100.0;
+                changed = true;
+            }
+            ui::tooltip(c"Negative values lower the view. Same global offset as Head Z up, including in vehicles. Does not resize the avatar.");
+            if ui::button(c"Reset eye height offset") {
+                st.xrHeadOffsetZ = 0.;
+                changed = true;
+            }
             let mut shortcut = SKIP_HOLD.load(Relaxed);
             if ui::checkbox(c"Hold Menu to skip", &mut shortcut) {
                 SKIP_HOLD.store(shortcut, Relaxed);

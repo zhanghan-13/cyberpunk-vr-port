@@ -18,6 +18,8 @@ pub mod pose;
 pub mod printf;
 pub mod reflex;
 pub mod skeleton;
+#[cfg(any(feature = "engine", test))]
+pub mod teleport_pointer;
 pub mod wheel;
 pub mod wire;
 #[cfg(feature = "engine")]

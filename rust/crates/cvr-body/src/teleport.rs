@@ -82,6 +82,7 @@ pub struct Input {
 pub enum Kind {
     #[default]
     Walk,
+    Point { side: usize },
     Jump,
     Evade,
     Swim {
@@ -116,8 +117,9 @@ pub fn controls(route: crate::comfort::Route, axis: Stick, turn_y: f32, jump: bo
 
 impl Kind {
     pub fn delta(self, axis: Stick, forward: Stick, yaw: f32) -> Option<Stick> {
-        let [x, y] = offset(axis, forward, yaw)?;
+        let [x, y] = offset_scaled(axis, forward, yaw, self == Kind::Walk)?;
         match self {
+            Kind::Point { .. } => None, // Never substitute head direction for a lost hand.
             Kind::Swim { vertical_only: true, .. } => Some([0., 0.]),
             Kind::Evade => {
                 let k = 1.5 / x.hypot(y);
@@ -125,6 +127,15 @@ impl Kind {
             }
             _ => Some([x, y]),
         }
+    }
+}
+
+/// XInput runs more often than the game. Invalidate the gesture even if the
+/// backward cancel and the return to centre occur between two preview ticks.
+pub fn aim_controls((stick, kind): (Stick, Kind), pointer: Option<usize>) -> Option<(Stick, Kind)> {
+    match (kind, pointer) {
+        (Kind::Walk, Some(side)) => (stick[1] >= -0.55).then_some((stick, Kind::Point { side })),
+        _ => Some((stick, kind)),
     }
 }
 
@@ -214,7 +225,11 @@ pub fn read_input() -> Input {
 
 /// Player forward in world XY, plus headset yaw relative to the body.
 /// Fixed-speed walking quantises the stick, so this takes the original axes.
-pub fn offset([x, y]: Stick, [fx, fy]: Stick, yaw: f32) -> Option<Stick> {
+pub fn offset(axis: Stick, forward: Stick, yaw: f32) -> Option<Stick> {
+    offset_scaled(axis, forward, yaw, true)
+}
+
+fn offset_scaled([x, y]: Stick, [fx, fy]: Stick, yaw: f32, linear: bool) -> Option<Stick> {
     let magnitude = x.hypot(y);
     let length = fx.hypot(fy);
     if !(0.2..=1.5).contains(&magnitude) || !(0.5..=1.5).contains(&length) || !yaw.is_finite() {
@@ -223,8 +238,14 @@ pub fn offset([x, y]: Stick, [fx, fy]: Stick, yaw: f32) -> Option<Stick> {
     let (s, c) = yaw.sin_cos();
     let right = x * c - y * s;
     let forward = x * s + y * c;
-    let travel = ((magnitude - 0.25) / 0.70).clamp(0.0, 1.0);
-    let scale = (0.4 + 4.6 * travel * travel) / (length * magnitude);
+    // Full analog travel for walking. Preserve the shorter, finer curve
+    // for deliberate vaults and water so existing controls don't change.
+    let travel = if linear {
+        ((magnitude - 0.25) / 0.75).clamp(0., 1.)
+    } else {
+        ((magnitude - 0.25) / 0.70).clamp(0., 1.).powi(2)
+    };
+    let scale = (0.4 + 4.6 * travel) / (length * magnitude);
     Some([(fy * right + fx * forward) * scale, (fy * forward - fx * right) * scale])
 }
 
@@ -253,6 +274,7 @@ enum Phase {
         start: u64,
         preview: u64,
         previous: Stick,
+        kind: Kind,
         released: Option<u64>,
     },
     Closing(u64),
@@ -279,6 +301,7 @@ impl Gesture {
         };
         let mag = stick[0].hypot(stick[1]);
         let neutral = mag < 0.15;
+        let pointing = matches!(input.kind, Kind::Point { .. });
         match &mut self.phase {
             Blocked => {
                 if neutral {
@@ -286,11 +309,13 @@ impl Gesture {
                 }
             }
             Idle => {
-                if mag >= 0.25 {
+                let start_aim = if pointing { stick[1] >= 0.65 && stick[0].abs() <= 0.6 } else { mag >= 0.25 };
+                if start_aim {
                     self.phase = Aiming {
                         start: now,
                         preview: now,
                         previous: stick,
+                        kind: input.kind,
                         released: None,
                     };
                     return Action::Preview(stick);
@@ -300,11 +325,13 @@ impl Gesture {
                 start,
                 preview,
                 previous,
+                kind,
                 released,
             } => {
                 if neutral {
                     let since = *released.get_or_insert(now);
-                    if since - *start < 80 {
+                    let minimum = if matches!(kind, Kind::Point { .. }) { 100 } else { 80 };
+                    if since - *start < minimum {
                         self.phase = Blocked;
                     } else if now - since >= 45 {
                         self.phase = Closing(now);
@@ -317,8 +344,11 @@ impl Gesture {
                     // Ignore the spring's fast return through shorter distances.
                     // A deliberate reduction settles and gets a new preview.
                     let settling = previous[0].hypot(previous[1]) - mag > 0.09;
+                    let switched = std::mem::discriminant(kind) != std::mem::discriminant(&input.kind);
                     *previous = stick;
-                    if !settling && mag >= 0.2 && now - *preview >= 55 {
+                    let interval = if pointing { 33 } else { 55 };
+                    if mag >= 0.2 && (switched || (!settling && now - *preview >= interval)) {
+                        *kind = input.kind;
                         *preview = now;
                         return Action::Preview(stick);
                     }
@@ -495,7 +525,45 @@ mod tests {
         }
     }
     #[test]
+    fn hand_aim_requires_forward_intent_and_honours_pullback() {
+        let mut g = Gesture::default();
+        let hand = |axis| {
+            let (stick, kind) = aim_controls((axis, Kind::Walk), Some(0))?;
+            Some(Input { stick: Some(stick), kind, ..Input::default() })
+        };
+        let neutral = hand([0., 0.]).unwrap();
+        let forward = hand([0., 1.]).unwrap();
+        assert_eq!(g.advance(0, forward, false), Hide);
+        assert_eq!(g.advance(10, neutral, false), Hide);
+        assert_eq!(g.advance(30, hand([-1., 0.]).unwrap(), false), Hide);
+        assert_eq!(g.advance(50, hand([0., 0.6]).unwrap(), false), Hide);
+        assert_eq!(g.advance(70, forward, false), Preview([0., 1.]));
+        assert_eq!(g.advance(110, forward, false), Preview([0., 1.]));
+        assert!(hand([0., -0.6]).is_none());
+        assert_eq!(g.advance(180, Input { epoch: 1, ..neutral }, false), Hide);
+        assert_eq!(g.advance(240, Input { epoch: 1, ..neutral }, true), Hide);
+        assert_eq!(forward.kind.delta([0., 1.], [0., 1.], 0.), None);
+        let mut tap = Gesture::default();
+        tap.advance(10, neutral, false);
+        tap.advance(20, forward, false);
+        assert_eq!(tap.advance(110, neutral, false), Hide);
+    }
+
+    #[test]
+    fn pointer_selection_does_not_remap_water_vaults_or_evades() {
+        use crate::comfort::Route::*;
+        let back = [0., -1.];
+        for input in [controls(Foot, back, 0., true), controls(Foot, back, 1., false), controls(Diving, back, -1., false)] {
+            assert_eq!(aim_controls(input, Some(0)), Some(input));
+        }
+        assert_eq!(aim_controls((back, Kind::Walk), None), Some((back, Kind::Walk)));
+        assert_eq!(aim_controls(([0., 1.], Kind::Walk), Some(1)).unwrap().1, Kind::Point { side: 1 });
+    }
+
+    #[test]
     fn full_circle_head_relative_distance() {
+        let mid = Kind::Walk.delta([0., 0.625], [0., 1.], 0.).unwrap();
+        assert!((mid[1] - 2.7).abs() < 0.001);
         for angle in 0..360 {
             let a = (angle as f32).to_radians();
             let (x, y) = a.sin_cos();

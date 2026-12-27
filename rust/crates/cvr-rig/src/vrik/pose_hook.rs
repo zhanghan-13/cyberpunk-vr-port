@@ -30,6 +30,7 @@ use super::wheel_grab::{cvr_anim_wheel_blend_target, cvr_anim_wheel_capture_anim
                         cvr_anim_wheel_hands_off, cvr_anim_wheel_maintain_grab, cvr_anim_wheel_publish_grab,
                         cvr_anim_wheel_store_target, cvr_anim_wheel_update};
 use super::*;
+use crate::teleport_pointer::{pointer_ray, publish_pointers};
 use crate::math::{quat_conj, quat_mul, quat_norm, quat_rotate_vec};
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
@@ -278,7 +279,6 @@ fn qmul_n(a: &Q, b: &Q) -> Q {
     o
 }
 
-
 /// The work of one pose apply; `locked` reports whether g_PlayerPoseStateLock was taken (the hook releases it).
 #[no_mangle]
 pub unsafe extern "C" fn cvr_anim_pose_apply(a1: *mut c_void, a2: *mut c_void, a4: u32, locked: *mut bool) {
@@ -464,6 +464,7 @@ unsafe fn player_pass_work(a1: *mut u8, pose_desc: *mut u8, bone_buf: *mut u8, t
         g_solveCacheModel = false;
         g_solveCacheTick = 0xFFFF_FFFF;
         super::body::reset_cutscene_posture();
+        publish_pointers(g_handsStableSeq, [None; 2]);
         return;
     }
     // THE TWO-HAND CAPTURE READS FIRST, BEFORE ANY LAYER OF OURS WRITES.
@@ -860,6 +861,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         cam_model_entity_quat.as_mut_ptr(), cam_model_paired_rot.as_mut_ptr(), paired_body_base.as_mut_ptr(),
         &mut camera_status);
     if !cam_model_valid {
+        publish_pointers(solve_hand_sequence, [None; 2]);
         cvr_anim_wheel_maintain_grab();
         let action = if snap_event { CAMERA_INVALIDATED } else { camera_status };
         if VRIK_RestoreMissingCamera(bone_buf, action, tick_now, now_ms()) {
@@ -1114,6 +1116,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
         }
         true
     };
+    let mut pointers = [None; 2];
     if !head_model_pos.is_null() {
         // Fallback body frame, replaced by HMD/body yaw once the camera pose is available.
         let mut body_up: V3;
@@ -1397,6 +1400,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                     let mut hm: Q = [0.0; 4];
                     VRIK_BuildViewHandTarget(vp_m.as_ptr(), rv_m.as_ptr(), vr_pos.as_ptr(), vr_quat.as_ptr(), scale_r,
                         off_r.as_ptr(), target.as_mut_ptr(), hm.as_mut_ptr());
+                    pointers[1] = pointer_ray(-1.0, vp_view, vp_m, m2w, target, hm, wrist_r_base, vr_quat);
                     super::weapon_wrist::note_bare_gun_world(1, qmul_n(&m2w, &recoil_weapon_frame(hm, Some(wrist_r_base), false)));
                     if right_holds_weapon {
                         if let Some(goff) = super::weapon_wrist::offset_hand(1) {
@@ -1616,6 +1620,7 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
                     let mut hm: Q = [0.0; 4];
                     VRIK_BuildViewHandTarget(vp_m.as_ptr(), rv_m.as_ptr(), vr_pos.as_ptr(), vr_quat.as_ptr(), scale_l,
                         off_l.as_ptr(), target.as_mut_ptr(), hm.as_mut_ptr());
+                    pointers[0] = pointer_ray(1.0, vp_view, vp_m, m2w, target, hm, wrist_l_base, vr_quat);
                     super::weapon_wrist::note_bare_gun_world(0, qmul_n(&m2w, &recoil_weapon_frame(hm, Some(wrist_l_base), true)));
                     // Apply per-weapon + global 3D grip offset on left hand when holding a weapon (LH or dual-wield).
                     let weapon_hand_l = cvr_anim_weapon_in_left_hand();
@@ -1760,6 +1765,8 @@ unsafe fn fresh_solve(bone_buf: *mut u8, track_buf: usize, track_count: u32, pos
             super::physhands::pose::publish_pose_frame();
         }
     }
+    // Each arm branch requires the corresponding tracked pose (sp(0) / sp(8)).
+    publish_pointers(solve_hand_sequence, pointers);
     // Passenger combat also replays its upper body in model space; ordinary seats keep the arm-only cache.
     {
         // window combat fits its pelvis to the HMD; seated driving replays upper locals so the native seat and root keep

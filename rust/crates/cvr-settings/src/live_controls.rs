@@ -286,6 +286,8 @@ unsafe fn subsystem(which: i32, line: *const c_char, s: *mut c_void) -> bool {
 // Separate from the C++-shared block so both layouts keep their offsets.
 pub static SKIP_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static MOTION_WARNINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static TELEPORT_HAND_AIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+pub static TELEPORT_RANGE_M: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(12);
 
 /// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
 /// must be selected explicitly, so out-of-range values fall back to fixed.
@@ -1090,6 +1092,14 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 v.xrMovementSource = intValue;
                 break 'line;
             }
+            if try_parse_int_key(line, c"xr_teleport_hand_aim", &mut intValue) {
+                TELEPORT_HAND_AIM.store(intValue != 0, std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
+            if try_parse_int_key(line, c"xr_teleport_range_m", &mut intValue) {
+                TELEPORT_RANGE_M.store(intValue.clamp(2, 12), std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
             if try_parse_int_key(line, c"xr_comfort_skip_hold", &mut intValue) {
                 SKIP_HOLD.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
                 break 'line;
@@ -1400,6 +1410,26 @@ mod migration_tests {
     fn zeroed_values() -> LiveControlsValues {
         // SAFETY: plain numeric fields.
         unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn teleport_aim_and_range_preserve_existing_eye_height() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = zeroed_values();
+        v.xrHeadOffsetZ = -0.073;
+        for (line, hand, metres) in [
+            (c"xr_teleport_hand_aim=0", false, 12),
+            (c"xr_teleport_range_m = 7", false, 7),
+            (c"xr_teleport_range_m=-1", false, 2),
+            (c"xr_teleport_hand_aim = 1", true, 2),
+            (c"xr_teleport_range_m=99", true, 12),
+        ] {
+            // SAFETY: parse static strings without a subsystem, as in the other ini tests.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(TELEPORT_HAND_AIM.load(Relaxed), hand);
+            assert_eq!(TELEPORT_RANGE_M.load(Relaxed), metres);
+            assert_eq!(v.xrHeadOffsetZ, -0.073);
+        }
     }
 
     #[test]

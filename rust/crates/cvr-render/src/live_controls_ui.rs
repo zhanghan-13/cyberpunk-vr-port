@@ -1028,6 +1028,8 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
         c"xr_movement_speed_mode=%d\nxr_left_stick_deadzone=%.3f\nxr_right_stick_deadzone=%.3f\nxr_max_input_threshold=%.3f\n",
         &[Arg::I(movement_speed_mode(st.xrMovementSpeedMode)), Arg::F(left as f64), Arg::F(right as f64), Arg::F(full as f64)],
     );
+    o.i(c"xr_teleport_hand_aim=%d\n", b(cvr_settings::live_controls::TELEPORT_HAND_AIM.load(Relaxed)));
+    o.i(c"xr_teleport_range_m=%d\n", cvr_settings::live_controls::TELEPORT_RANGE_M.load(Relaxed));
     o.i(c"xr_comfort_skip_hold=%d\n", b(cvr_settings::live_controls::SKIP_HOLD.load(Relaxed)));
     o.i(c"xr_comfort_motion_warnings=%d\n", b(cvr_settings::live_controls::MOTION_WARNINGS.load(Relaxed)));
     o.i(

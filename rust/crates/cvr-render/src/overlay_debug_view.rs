@@ -3,7 +3,7 @@
 //! barrel dot is, so that it stands in the world in both eyes; cut at a near plane 5 cm ahead, drawn 1.2 px on the
 //! background list in the view's palette.
 use crate::eye_windows as ew;
-use crate::imgui::{background_draw_list_handle, Io};
+use crate::imgui::{self, background_draw_list_handle, Io};
 use crate::overlay_exports::CyberpunkVR_BarrelDotEyeSign;
 use crate::teleport_marker;
 use cvr_camera::barrel_dot::{camera_right, half_ipd, head_center, main_sign};
@@ -53,7 +53,25 @@ const PALETTE: [u32; 10] = [
     col(255, 215, 70, 220),
 ];
 const NEAR_PLANE: f32 = 0.05;
+const ACCEPT: u32 = col(70, 255, 150, 255);
+const REJECT: u32 = col(255, 83, 72, 255);
+const DIRECTION: u32 = col(96, 235, 255, 255);
 static SEGMENTS: std::sync::Mutex<Vec<Segment>> = std::sync::Mutex::new(Vec::new());
+
+/// The camera's frame is X right, Y forward, Z up. Preserve line order when
+/// clipping either end, including arcs which start just behind the headset.
+fn clip_near(a: [f32; 3], b: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let cut = |p: [f32; 3], q: [f32; 3]| {
+        let t = (NEAR_PLANE - p[1]) / (q[1] - p[1]);
+        [p[0] + (q[0] - p[0]) * t, NEAR_PLANE, p[2] + (q[2] - p[2]) * t]
+    };
+    match (a[1] >= NEAR_PLANE, b[1] >= NEAR_PLANE) {
+        (false, false) => None,
+        (false, true) => Some((cut(a, b), b)),
+        (true, false) => Some((a, cut(b, a))),
+        (true, true) => Some((a, b)),
+    }
+}
 
 fn debug_camera() -> Option<([f32; 3], [f32; 4])> {
     let mut bf = BarrelFrame::default();
@@ -78,13 +96,17 @@ pub extern "C" fn cvr_overlay_debug_view() {
         segments.resize(MAX_SEGMENTS + teleport_marker::MAX_LINES, Segment::default());
     }
     // SAFETY: the first MAX_SEGMENTS entries are reserved for the collision view.
-    let count = unsafe { cvr_debug_view_copy(segments.as_mut_ptr(), MAX_SEGMENTS as i32) } as usize;
+    let count = unsafe { cvr_debug_view_copy(segments.as_mut_ptr(), MAX_SEGMENTS as i32) }.clamp(0, MAX_SEGMENTS as i32) as usize;
     let mut end = count;
-    let camera = if let Some(marker) = teleport_marker::current() {
-        marker.lines(|a, b| {
-            segments[end] = Segment { a, b, color: if marker.valid { 1 } else { 2 } };
+    let preview = teleport_marker::current();
+    let color = if preview.is_some_and(|m| m.valid) { ACCEPT } else { REJECT };
+    let camera = if let Some(marker) = &preview {
+        let mut stroke = |a, b| {
+            segments[end] = Segment { a, b, color };
             end += 1;
-        });
+        };
+        marker.arc(&mut stroke);
+        marker.lines(stroke);
         let camera = crate::world_markers::located_camera();
         if let Some((head, q)) = camera {
             let world = |p| {
@@ -92,7 +114,7 @@ pub extern "C" fn cvr_overlay_debug_view() {
                 [head[0] + v[0], head[1] + v[1], head[2] + v[2]]
             };
             marker.cue(|a, b| {
-                segments[end] = Segment { a: world(a), b: world(b), color: if marker.valid { 1 } else { 2 } };
+                segments[end] = Segment { a: world(a), b: world(b), color: if marker.valid { DIRECTION } else { REJECT } };
                 end += 1;
             });
         }
@@ -114,6 +136,16 @@ pub extern "C" fn cvr_overlay_debug_view() {
     }
     let Some(dl) = background_draw_list_handle() else { return };
     let Some(window) = ew::overlay_window(display[0], display[1]) else { return };
+    // Legacy second-eye replay omits the background list. In engine stereo
+    // both projections go directly into the side-by-side back buffer.
+    let guide = if !engine_stereo && preview.is_some() { imgui::foreground_draw_list() } else { dl };
+    let thickness = (display[1] * 0.0022).clamp(3.0, 7.0);
+    let label = preview.as_ref().and_then(|m| m.distance()).map(|text| {
+        let font = imgui::font();
+        let size = (display[1] * 0.025).clamp(22.0, 64.0);
+        let extent = font.calc_text_size_a(size, f32::MAX, 0.0, text);
+        (text, font, size, extent)
+    });
     let rgt = camera_right(q);
     // SAFETY: a plain call.
     let half = half_ipd(unsafe { CyberpunkVRPort_HalfIpd() }, ew::shared_slot(HALF_IPD_SLOT));
@@ -141,31 +173,72 @@ pub extern "C" fn cvr_overlay_debug_view() {
                 ny = map_ndc_y(ny, &windows[main_eye], &windows[1 - main_eye]);
                 sc = [(nx * 0.5 + 0.5) * display[0], (0.5 - ny * 0.5) * display[1]];
             }
-            Some([left + sc[0], sc[1]])
+            (sc[0].is_finite() && sc[1].is_finite()).then_some([left + sc[0], sc[1]])
         };
+        // Batch connected strokes so the dark outline never cuts through
+        // the bright arc at each join. No allocations or extra projections.
+        let draw = |points: &[[f32; 2]], tint| {
+            if points.len() >= 2 {
+                guide.polyline(points, col(0, 0, 0, 216), 0, thickness * 1.75);
+                guide.polyline(points, tint, 0, thickness);
+            }
+        };
+        let mut points = [[0.0; 2]; teleport_marker::MAX_LINES + 1];
+        let mut n = 0;
+        let mut tint = color;
         for (i, s) in segments[..end].iter().enumerate() {
-            let mut a = rotate([s.a[0] - e[0], s.a[1] - e[1], s.a[2] - e[2]], inverse);
-            let mut b = rotate([s.b[0] - e[0], s.b[1] - e[1], s.b[2] - e[2]], inverse);
-            // the camera's frame is X right, Y forward, Z up
-            if a[1] < NEAR_PLANE && b[1] < NEAR_PLANE {
+            let a = rotate([s.a[0] - e[0], s.a[1] - e[1], s.a[2] - e[2]], inverse);
+            let b = rotate([s.b[0] - e[0], s.b[1] - e[1], s.b[2] - e[2]], inverse);
+            let Some((a, b)) = clip_near(a, b) else { continue };
+            let (Some(pa), Some(pb)) = (to_screen(a), to_screen(b)) else { continue };
+            if i < count {
+                let color = PALETTE.get(s.color as usize).copied().unwrap_or(PALETTE[0]);
+                dl.line(pa, pb, color, 1.2);
                 continue;
             }
-            if a[1] < NEAR_PLANE {
-                let t = (NEAR_PLANE - a[1]) / (b[1] - a[1]);
-                a = [a[0] + (b[0] - a[0]) * t, NEAR_PLANE, a[2] + (b[2] - a[2]) * t];
-            } else if b[1] < NEAR_PLANE {
-                let t = (NEAR_PLANE - b[1]) / (a[1] - b[1]);
-                b = [b[0] + (a[0] - b[0]) * t, NEAR_PLANE, b[2] + (a[2] - b[2]) * t];
+            if n > 0 && (points[n - 1] != pa || tint != s.color) {
+                draw(&points[..n], tint);
+                n = 0;
             }
-            let (Some(pa), Some(pb)) = (to_screen(a), to_screen(b)) else { continue };
-            let color = PALETTE.get(s.color as usize).copied().unwrap_or(PALETTE[0]);
-            if i >= count {
-                dl.line(pa, pb, col(0, 0, 0, 195), 5.0);
-                dl.line(pa, pb, color, 3.0);
-            } else {
-                dl.line(pa, pb, color, 1.2);
+            if n == 0 {
+                points[0] = pa;
+                tint = s.color;
+                n = 1;
+            }
+            points[n] = pb;
+            n += 1;
+        }
+        draw(&points[..n], tint);
+        // Keep the readout below the direction cue at the same binocular
+        // depth even when the landing point itself is off screen.
+        if let Some((text, font, size, [w, h])) = label {
+            if let Some([x, y]) = to_screen([-half * sign, teleport_marker::CUE_DEPTH, -0.63]) {
+                let pos = [x - w * 0.5, y - h * 0.5];
+                let (px, py) = (size * 0.34, size * 0.15);
+                guide.rect_filled_rounded(
+                    [pos[0] - px, pos[1] - py],
+                    [pos[0] + w + px, pos[1] + h + py],
+                    col(5, 10, 14, 225), size * 0.2, 0,
+                );
+                guide.text(font, size, pos, color, text.as_ptr(), core::ptr::null(), 0.0);
             }
         }
         dl.pop_clip_rect();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_crossing_arc_in_both_directions_without_mirroring_behind_the_eye() {
+        let rear = [-1.0, NEAR_PLANE - 0.25, 1.0];
+        let front = [1.0, NEAR_PLANE + 0.25, 2.0];
+        let cut = [0.0, NEAR_PLANE, 1.5];
+        assert_eq!(clip_near(rear, front), Some((cut, front)));
+        assert_eq!(clip_near(front, rear), Some((front, cut)));
+        assert_eq!(clip_near(cut, front), Some((cut, front)));
+        assert_eq!(clip_near(rear, [0.0; 3]), None);
     }
 }

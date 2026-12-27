@@ -4,13 +4,64 @@ use cvr_body::teleport::{self, Action, Blink, Gesture};
 use cvr_body::teleport_ground::landing;
 
 #[test]
+fn holding_forward_aims_with_the_hand_and_release_uses_only_the_displayed_ring() {
+    use cvr_body::teleport::{aim_controls, Input, Kind};
+    use cvr_body::teleport_aim::trace;
+    use cvr_body::teleport_ground::assisted_landing;
+
+    let feet = [-2245.0, 750.0, 12.0];
+    let hand = [-2245.25, 750.3, 13.05];
+    let flat = |a: [f32; 3], _: [f32; 3], floor: bool| Ok(floor.then_some([a[0], a[1], feet[2]]));
+    let mut g = Gesture::default();
+    let mut input = Input::default();
+    let mut update = |ms, y, covered| {
+        let (s, k) = aim_controls(([0., y], Kind::Walk), Some(0)).unwrap();
+        input.stick = Some(s);
+        input.kind = k;
+        g.advance(ms, input, covered)
+    };
+    assert_eq!(update(0, 0., false), Action::Hide);
+    let mut shown = None;
+    for (ms, degrees) in [(10, -60.0_f32), (65, -25.), (125, 0.), (170, 15.)] {
+        assert_eq!(update(ms, 1., false), Action::Preview([0., 1.]));
+        let (s, c) = degrees.to_radians().sin_cos();
+        let arc = trace(feet, hand, [-c, 0., s], 12., |a, b| {
+            Ok((b[2] <= feet[2]).then(|| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * (feet[2] - a[2]) / (b[2] - a[2]))))
+        })
+        .unwrap();
+        let delta = [arc.target[0] - feet[0], arc.target[1] - feet[1]];
+        let end = assisted_landing(feet, delta, flat).unwrap();
+        // Same forward stick throughout, yet the marker moves further left.
+        assert!(end[0] < shown.unwrap_or(feet)[0]);
+        shown = Some(end);
+    }
+    let end = shown.unwrap();
+    assert_eq!(update(190, 0., false), Action::Keep);
+    assert_eq!(update(240, 0., false), Action::CloseEyes);
+    assert_eq!(update(250, 0., false), Action::Keep);
+    assert_eq!(update(260, 0., true), Action::Commit);
+    let delta = [end[0] - feet[0], end[1] - feet[1]];
+    assert_eq!(landing(feet, delta, flat), Some(end));
+    // New obstacle after release. No fallback to a different point.
+    assert!(landing(feet, delta, |a, b, floor| if floor { flat(a, b, true) } else { Ok(Some(a)) }).is_none());
+    assert_eq!(update(290, 0., true), Action::Hide);
+}
+
+#[test]
 fn tutorial_drops_a_held_turn_and_restores_thirty_degree_steps() {
     use cvr_body::comfort::{cinematic, Motion, Route, Router};
     use cvr_body::policy::route_controller_turn;
     let mut router = Router::default();
     let mut armed = 0;
     let mut turn = |now, tier, axis| {
-        let route = router.update(now, Motion { enabled: true, scene: cinematic(tier), ..Motion::default() });
+        let route = router.update(
+            now,
+            Motion {
+                enabled: true,
+                scene: cinematic(tier),
+                ..Motion::default()
+            },
+        );
         assert!(matches!(route, Route::Foot | Route::Scripted));
         let cmd = route_controller_turn(axis, axis, !route.blocks_snap(tier), &mut armed, 30., 0.8, 0.5);
         if route == Route::Foot {

@@ -1399,7 +1399,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         vr.buttons &= !0x1000;
     }
     if teleport || auto_ladder {
-        let valid = if left_handed && trades_sticks(lc.left_handed_bindings) {
+        let move_right = left_handed && trades_sticks(lc.left_handed_bindings);
+        let valid = if move_right {
             physical.right_hand_valid
         } else {
             physical.left_hand_valid
@@ -1414,7 +1415,8 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
                 cvr_body::teleport::publish(None);
             } else {
                 let controls = m.teleport_combo.sample(route, axis, vr.right_thumb_y, jump);
-                cvr_body::teleport::publish_controls(Some(controls));
+                let pointer = cvr_settings::live_controls::TELEPORT_HAND_AIM.load(Ordering::Relaxed).then_some(usize::from(move_right));
+                cvr_body::teleport::publish_controls(cvr_body::teleport::aim_controls(controls, pointer));
             }
             if !interface {
                 if route.water() || vr.right_thumb_y > 0. {

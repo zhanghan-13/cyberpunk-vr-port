@@ -5,9 +5,11 @@ use super::{belt, boards, game_system, view};
 use crate::script_call::Value;
 use cvr_body::comfort::{self, Motion, Route, Router};
 use cvr_body::teleport::{self, blink, Action, Gesture, Kind, Stick};
-use cvr_body::teleport_ground::{jump_landing, landing};
+use cvr_body::teleport_aim;
+use cvr_body::teleport_ground::{assisted_landing, jump_landing, landing};
 use cvr_render::cpp_services as live;
-use cvr_render::teleport_marker::set_teleport_marker;
+use cvr_render::teleport_marker::{set_teleport_arc, set_teleport_marker};
+use cvr_rig::teleport_pointer::current as teleport_pointer;
 use cvr_rig::vrik::{body_heading, climb_traversal, nightcoop, physhands, swimming_input};
 use red4ext_abi::handle::Handle;
 use std::sync::{LazyLock, Mutex};
@@ -166,15 +168,12 @@ fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
     Some((p, [f[0], f[1]]))
 }
 
-fn probe(player: &Handle, from: Point, delta: Stick, kind: Kind) -> Option<Point> {
-    if player.is_null() {
-        return None;
-    }
+fn scene_rays() -> Option<impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>> {
     let sq = game_system("GetSpatialQueriesSystem");
     if sq.is_null() {
         return None;
     }
-    let rays = |a: Point, b: Point, floor: bool| {
+    Some(move |a: Point, b: Point, floor: bool| {
         let ray = |method, group| {
             view::raycast(
                 sq.instance,
@@ -193,22 +192,31 @@ fn probe(player: &Handle, from: Point, delta: Stick, kind: Kind) -> Option<Point
                 return Ok(Some(hit));
             }
         }
-        // A mesh can overlap a beach or street. A vertical ray lands on the higher surface.
+        // On a sloped arc the first surface may not be the higher one.
         let solid = ray("SyncRaycastByCollisionGroup", "Static")?;
         if !floor && solid.is_some() {
             return Ok(solid);
         }
         let terrain = ray("SyncRaycastByCollisionGroup", "Terrain")?;
+        let distance = |p: Point| (0..3).map(|i| (p[i] - a[i]).powi(2)).sum::<f32>();
         Ok(match (solid, terrain) {
-            (Some(a), Some(b)) => Some(if a[2] >= b[2] { a } else { b }),
+            (Some(p), Some(q)) => Some(if distance(p) <= distance(q) { p } else { q }),
             _ => solid.or(terrain),
         })
-    };
+    })
+}
+
+fn probe(
+    from: Point, delta: Stick, kind: Kind, preview: bool,
+    rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
+) -> Option<Point> {
     if let Kind::Swim { vertical, dive, .. } = kind {
         return cvr_body::teleport_water::landing(from, delta, dive, vertical, super::teleport_water::water_level, rays);
     }
     if kind == Kind::Jump {
         jump_landing(from, delta, rays)
+    } else if preview && matches!(kind, Kind::Point { .. } | Kind::Walk) {
+        assisted_landing(from, delta, rays)
     } else {
         landing(from, delta, rays)
     }
@@ -222,7 +230,10 @@ fn commit(player: &Handle, preview: Preview, epoch: u64) -> Option<()> {
     } else {
         [dest[0] - from[0], dest[1] - from[1]]
     };
-    let at = probe(player, from, delta, kind)?;
+    if let Kind::Point { side } = kind {
+        teleport_pointer(side)?;
+    }
+    let at = probe(from, delta, kind, false, scene_rays()?)?;
     if !teleport::same_landing(start, from, dest, at) {
         return None;
     }
@@ -282,6 +293,7 @@ pub(super) fn status() -> String {
         "route": format!("{:?}", comfort::route()),
         "tracking": tracking_live(),
         "stick": input.stick, "mode": cvr_settings::lc!(xrMovementSpeedMode),
+        "gesture": format!("{:?}", input.kind),
         "position": at, "target": requested, "preview": preview, "accepted": accepted,
         "eligibleForward": facing,
         "scene": live::cvr_cpp_pose_scene_tier(),
@@ -289,6 +301,39 @@ pub(super) fn status() -> String {
         "motion": super::vrik::locomotion_snapshot(),
     });
     format!("comfort {info}")
+}
+
+/// None hides the marker. An invalid target still gets a red preview.
+fn preview(player: &Handle, stick: Stick, kind: Kind) -> Option<(Preview, bool)> {
+    let (start, forward) = origin(player, kind)?;
+    let mut rays = scene_rays()?;
+    // SAFETY: read the current character's live heading on the gameplay thread.
+    let yaw = cvr_xr::tracking::cvr_xr_hmd_yaw_rel_to_body() - unsafe { body_heading::cvr_body_heading_offset() };
+    if let Kind::Point { side } = kind {
+        let (hand, direction) = teleport_pointer(side)?;
+        let range = cvr_settings::live_controls::TELEPORT_RANGE_M.load(std::sync::atomic::Ordering::Relaxed);
+        let arc = teleport_aim::trace(start, hand, direction, range as f32, |a, b| rays(a, b, true))?;
+        let delta = [arc.target[0] - start[0], arc.target[1] - start[1]];
+        let hit = probe(start, delta, kind, true, rays);
+        let dest = hit.unwrap_or(arc.target);
+        let actual = [dest[0] - start[0], dest[1] - start[1]];
+        let cue = teleport_aim::cue(actual, forward, yaw);
+        set_teleport_arc(hand, dest, arc.lift(dest), actual[0].hypot(actual[1]), hit.is_some(), cue);
+        return Some((Preview { start, dest, delta: actual, kind }, hit.is_some()));
+    }
+    let delta = kind.delta(stick, forward, yaw)?;
+    let hit = probe(start, delta, kind, true, rays);
+    let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
+    let [x, y] = stick;
+    let cue = match kind {
+        Kind::Swim { vertical_only, .. } => {
+            let [x, y] = if vertical_only { [0., 0.] } else { [x, y] };
+            [x, y, (dest[2] - start[2]) / 1.5]
+        }
+        _ => [x, y, 0.],
+    };
+    set_teleport_marker(Some((dest, hit.is_some(), cue)));
+    Some((Preview { start, dest, delta, kind }, hit.is_some()))
 }
 
 pub(super) fn tick() {
@@ -320,7 +365,8 @@ pub(super) fn tick() {
     let next = route(&mut state, &player, now);
     comfort::set_route(next);
     let input = teleport::read_input();
-    if !next.can_aim() || input.stick.is_none() || !tracking_live() {
+    let lost_hand = matches!(state.preview, Some(Preview { kind: Kind::Point { side }, .. }) if teleport_pointer(side).is_none());
+    if !next.can_aim() || input.stick.is_none() || !tracking_live() || lost_hand {
         state.gesture = Gesture::default();
         state.preview = None;
         set_teleport_marker(None);
@@ -338,35 +384,13 @@ pub(super) fn tick() {
             set_teleport_marker(None);
         }
         Action::Preview(stick) => {
-            // Same tracking-relative yaw as the native on-foot input path.
-            // SAFETY: read the current character's live heading on the gameplay thread.
-            let yaw = cvr_xr::tracking::cvr_xr_hmd_yaw_rel_to_body() - unsafe { body_heading::cvr_body_heading_offset() };
-            let target = origin(&player, input.kind).and_then(|(from, f)| {
-                let delta = input.kind.delta(stick, f, yaw)?;
-                let fallback = [from[0] + delta[0], from[1] + delta[1], from[2]];
-                let hit = probe(&player, from, delta, input.kind);
-                Some((
-                    Preview {
-                        start: from,
-                        dest: hit.unwrap_or(fallback),
-                        delta,
-                        kind: input.kind,
-                    },
-                    hit.is_some(),
-                ))
-            });
-            set_teleport_marker(target.map(|(p, valid)| {
-                let [x, y] = stick;
-                let cue = match p.kind {
-                    Kind::Swim { vertical_only, .. } => {
-                        let [x, y] = if vertical_only { [0., 0.] } else { [x, y] };
-                        [x, y, (p.dest[2] - p.start[2]) / 1.5]
-                    }
-                    _ => [x, y, 0.],
-                };
-                (p.dest, valid, cue)
-            }));
-            state.preview = target.and_then(|(p, valid)| valid.then_some(p));
+            state.preview = match preview(&player, stick, input.kind) {
+                Some((p, valid)) => valid.then_some(p),
+                None => {
+                    set_teleport_marker(None);
+                    None
+                }
+            };
         }
         Action::Keep => {}
         Action::CloseEyes => {

@@ -1,16 +1,41 @@
-//! The game thread publishes a foot position. Present samples it once for both eyes.
+//! Publish the whole preview at once so both eyes see the same path and landing.
+use std::ffi::CStr;
+use std::io::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_AGE: Duration = Duration::from_millis(200);
 const SIDES: usize = 24;
 const RING_LINES: usize = SIDES + 2;
-pub(crate) const MAX_LINES: usize = RING_LINES + 6;
+const ARC_STEPS: usize = 32;
+pub(crate) const MAX_LINES: usize = ARC_STEPS + RING_LINES + 6;
+pub(crate) const CUE_DEPTH: f32 = 1.65;
+
+#[derive(Clone, Copy)]
+struct Path {
+    start: [f32; 3],
+    lift: f32,
+    distance: [u8; 16],
+}
+
+impl Path {
+    fn new(start: [f32; 3], lift: f32, meters: f32) -> Option<Self> {
+        if !start.iter().all(|p| p.is_finite()) || !lift.is_finite() || !meters.is_finite() || meters < 0.0 {
+            return None;
+        }
+        // Format the feet-to-landing distance once, not the distance from
+        // the launch point or the length of the parabolic path.
+        let mut distance = [0; 16];
+        write!(&mut distance[..15], "{meters:.1} m").ok()?;
+        Some(Self { start, lift, distance })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Marker {
     at: [f32; 3],
     direction: [f32; 3],
+    path: Option<Path>,
     pub valid: bool,
     updated: Instant,
 }
@@ -19,15 +44,14 @@ static TARGET: Mutex<Option<Marker>> = Mutex::new(None);
 
 /// Refresh while aiming. Clear on cancellation, release or a change of control context.
 pub fn set_teleport_marker(point: Option<([f32; 3], bool, [f32; 3])>) {
-    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) =
-        point
-            .filter(|(at, _, dir)| at.iter().chain(dir).all(|v| v.is_finite()))
-            .map(|(at, valid, direction)| Marker {
-                at,
-                valid,
-                direction,
-                updated: Instant::now(),
-            });
+    let marker = point.and_then(|(at, valid, dir)| Marker::new(at, valid, dir, None));
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = marker;
+}
+
+/// World-space launch and landing. The supplied lift multiplies t * (1 - t).
+pub fn set_teleport_arc(start: [f32; 3], dest: [f32; 3], lift: f32, meters: f32, valid: bool, cue: [f32; 3]) {
+    let marker = Path::new(start, lift, meters).and_then(|path| Marker::new(dest, valid, cue, Some(path)));
+    *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = marker;
 }
 
 pub(crate) fn current() -> Option<Marker> {
@@ -36,10 +60,39 @@ pub(crate) fn current() -> Option<Marker> {
 }
 
 impl Marker {
+    fn new(at: [f32; 3], valid: bool, direction: [f32; 3], path: Option<Path>) -> Option<Self> {
+        at.iter().chain(&direction).all(|v| v.is_finite()).then(|| Self { at, direction, path, valid, updated: Instant::now() })
+    }
+
+    pub fn distance(&self) -> Option<&CStr> {
+        CStr::from_bytes_until_nul(&self.path.as_ref()?.distance).ok()
+    }
+
+    /// The projection can clip each short segment at the camera plane.
+    /// A broken path for rejected targets remains distinct without colour.
+    pub fn arc(&self, mut line: impl FnMut([f32; 3], [f32; 3])) {
+        let Some(path) = &self.path else { return };
+        let mut prev = path.start;
+        for i in 1..=ARC_STEPS {
+            let t = i as f32 / ARC_STEPS as f32;
+            let mut next = self.at;
+            if i != ARC_STEPS {
+                for (p, a) in next.iter_mut().zip(path.start) {
+                    *p = a + (*p - a) * t;
+                }
+                next[2] += path.lift * t * (1.0 - t);
+            }
+            if self.valid || i % 3 != 0 {
+                line(prev, next);
+            }
+            prev = next;
+        }
+    }
+
     /// Keep an aiming cue within view when the ring is behind the player or
     /// directly below them. Camera metres, projected once per eye like the ring.
-    pub fn cue(self, mut line: impl FnMut([f32; 3], [f32; 3])) {
-        let point = |x, z| [x, 1.65, z - 0.39];
+    pub fn cue(&self, mut line: impl FnMut([f32; 3], [f32; 3])) {
+        let point = |x, z| [x, CUE_DEPTH, z - 0.39];
         if !self.valid {
             for d in [-0.04, 0.04] {
                 line(point(-d, -0.04), point(d, 0.04));
@@ -67,7 +120,7 @@ impl Marker {
     }
 
     /// A 36 cm ring in the horizontal plane. Cross it out on rejection, so colour is optional.
-    pub fn lines(self, mut line: impl FnMut([f32; 3], [f32; 3])) {
+    pub fn lines(&self, mut line: impl FnMut([f32; 3], [f32; 3])) {
         let [x, y, z] = self.at;
         let point = |dx, dy| [x + dx, y + dy, z + 0.02];
         let start = point(0.18, 0.0);
@@ -92,10 +145,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn arc_matches_the_requested_lift_landing_and_independent_player_distance() {
+        let start = [0., 0., 3.];
+        let dest = [4., 2., 1.];
+        let marker = Marker::new(dest, true, [1., 0., -1.], Path::new(start, 4.0, 2.56)).unwrap();
+        assert_eq!(marker.distance().unwrap().to_bytes(), b"2.6 m");
+        let mut lines = Vec::new();
+        marker.arc(|a, b| lines.push((a, b)));
+        assert_eq!(lines.len(), ARC_STEPS);
+        assert_eq!(lines[0].0, start);
+        assert_eq!(lines[ARC_STEPS / 2].0, [2., 1., 3.]);
+        assert_eq!(lines.last().unwrap().1, dest);
+        assert!(lines.windows(2).all(|w| w[0].1 == w[1].0));
+        marker.lines(|a, b| lines.push((a, b)));
+        marker.cue(|a, b| lines.push((a, b)));
+        assert!(lines.len() <= MAX_LINES);
+    }
+
+    #[test]
+    fn rejected_arc_is_dashed_all_the_way_to_the_crossed_landing() {
+        let dest = [0., -4., 0.];
+        let marker = Marker::new(dest, false, [0.; 3], Path::new([0.; 3], 1.0, 4.0)).unwrap();
+        let mut lines = Vec::new();
+        marker.arc(|a, b| lines.push((a, b)));
+        assert_eq!(lines.len(), ARC_STEPS - ARC_STEPS / 3);
+        assert_eq!(lines.last().unwrap().1, dest);
+        assert_eq!(lines.windows(2).filter(|w| w[0].1 != w[1].0).count(), ARC_STEPS / 3);
+    }
+
+    #[test]
     fn both_shapes_are_closed_and_only_invalid_is_crossed_out() {
         for valid in [true, false] {
             let marker = Marker {
                 at: [-1072.0, 417.0, 7.1],
+                path: None,
                 valid,
                 direction: [0., 1., 0.],
                 updated: Instant::now(),
@@ -117,6 +200,7 @@ mod tests {
         for (direction, valid, count) in [([0., 0., -1.], true, 3), ([-1., 0., 1.], true, 6), ([0., -1., 0.], false, 2)] {
             let m = Marker {
                 at: [0.; 3],
+                path: None,
                 valid,
                 direction,
                 updated: Instant::now(),
@@ -136,10 +220,18 @@ mod tests {
 
     #[test]
     fn cancelled_invalid_and_stale_publications_disappear() {
+        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3]);
+        assert!(current().unwrap().path.is_some());
         set_teleport_marker(Some(([1.0; 3], false, [0.; 3])));
         assert!(!current().unwrap().valid);
+        assert!(current().unwrap().distance().is_none());
+        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3]);
         set_teleport_marker(None);
         assert!(current().is_none());
+        for (start, lift, meters) in [([f32::NAN; 3], 1., 2.), ([1.; 3], f32::INFINITY, 2.), ([1.; 3], 1., -1.)] {
+            set_teleport_arc(start, [2.; 3], lift, meters, true, [0.; 3]);
+            assert!(current().is_none());
+        }
         set_teleport_marker(Some(([f32::NAN; 3], true, [0.; 3])));
         assert!(current().is_none());
         set_teleport_marker(Some(([2.0; 3], true, [0.; 3])));
