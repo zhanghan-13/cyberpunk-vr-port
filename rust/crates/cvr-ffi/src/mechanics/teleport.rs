@@ -10,7 +10,7 @@ use cvr_body::teleport_ground::{assisted_landing, jump_landing, landing};
 use cvr_render::cpp_services as live;
 use cvr_render::teleport_marker::{set_teleport_arc, set_teleport_marker};
 use cvr_rig::teleport_pointer::current as teleport_pointer;
-use cvr_rig::vrik::{body_heading, climb_traversal, nightcoop, physhands, swimming_input};
+use cvr_rig::vrik::{body_heading, climb_traversal, nightcoop, physhands, swimming_input, workspot_camera};
 use red4ext_abi::handle::Handle;
 use std::sync::{LazyLock, Mutex};
 
@@ -28,8 +28,10 @@ struct State {
     gesture: Gesture,
     player: usize,
     preview: Option<Preview>,
+    aim: teleport_aim::AimFilter,
     router: Router,
     water_check: Option<(u64, bool)>,
+    workspot: Option<bool>,
     last_position: Option<(u64, Point, [f32; 2])>,
     ignore_motion_until: u64,
     accepted: u32,
@@ -39,6 +41,8 @@ struct State {
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
 
 pub(super) fn reset() {
+    workspot_camera::publish(None);
+    super::dialogue_input::reset();
     cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
     comfort::set_route(Route::Off);
     teleport::publish(None);
@@ -52,8 +56,58 @@ fn position(player: &Handle) -> Option<Point> {
     [x, y, z].iter().all(|v| v.is_finite()).then_some([x, y, z])
 }
 
+/// The port uses one camera path for both standalone story shots and
+/// braindances. Only an explicitly confirmed story shot may use the seat hold.
+pub(super) fn external_camera() -> bool {
+    live::cvr_cpp_remote_cam_on()
+        || live::cvr_cpp_in_braindance()
+        || ((live::cvr_cpp_braindance_active() || live::cvr_cpp_device_cam_active()) && !workspot_camera::story_camera())
+}
+
+fn camera_context(player: &Handle, motion: Motion) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !cvr_settings::live_controls::WORKSPOT_SNAP.load(Relaxed)
+        || motion.native_only
+        || motion.vehicle
+        || motion.traversal
+        || motion.in_water
+        || motion.ladder
+        || motion.elevator
+        || !cvr_xr::events::cvr_xr_session_shared_ref().focused.load(Relaxed)
+        || live::cvr_cpp_menu_mode() != 0
+        || super::menu_main::is_open()
+        || external_camera()
+        || super::vr_perks::finisher_action_active()
+        || super::game_paused().ok()?
+        || boards::in_menu_cached(player).ok()??
+        || belt::m::<bool>(player, "IsInCombat", &[]).ok()?
+        || belt::m::<bool>(player, "IsDead", &[]).ok()?
+    {
+        return None;
+    }
+    let board = boards::psm_board(player).ok()?;
+    if board.is_null() {
+        return None;
+    }
+    let read = |field| boards::get::<i32>(&board, "GetInt", boards::cached_field("PlayerStateMachine", field).ok()?).ok();
+    if read("Vehicle")? != 0 || read("Takedown")? != 0 {
+        return None;
+    }
+    if read("IsInWorkspot") == Some(1) || motion.loco == 9 {
+        return Some(true);
+    }
+    let system = game_system("GetWorkspotSystem");
+    if system.is_null() {
+        return None;
+    }
+    belt::m::<bool>(&system, "IsActorInWorkspot", &[Value::Handle(player)]).ok()
+}
+
 fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     if player.is_null() || live::cvr_cpp_lobby_world_shown() {
+        workspot_camera::publish(None);
+        state.workspot = None;
+        super::dialogue_input::reset();
         cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
         state.skip = Default::default();
         return Route::Off;
@@ -103,6 +157,12 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
         water_known,
     };
     let next = state.router.update(now, motion);
+    let workspot = camera_context(player, motion);
+    if state.workspot != workspot && (state.workspot == Some(true) || workspot == Some(true)) {
+        cvr_host::log!("[comfort] workspot={workspot:?} tier={tier} loco={loco}\n");
+    }
+    state.workspot = workspot;
+    workspot_camera::publish(workspot);
     state.skip.update(player, motion, next, tier, now);
     if next != comfort::route() {
         cvr_host::log!(
@@ -207,7 +267,10 @@ fn scene_rays() -> Option<impl FnMut(Point, Point, bool) -> Result<Option<Point>
 }
 
 fn probe(
-    from: Point, delta: Stick, kind: Kind, preview: bool,
+    from: Point,
+    delta: Stick,
+    kind: Kind,
+    preview: bool,
     rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
 ) -> Option<Point> {
     if let Kind::Swim { vertical, dive, .. } = kind {
@@ -304,23 +367,33 @@ pub(super) fn status() -> String {
 }
 
 /// None hides the marker. An invalid target still gets a red preview.
-fn preview(player: &Handle, stick: Stick, kind: Kind) -> Option<(Preview, bool)> {
+fn preview(player: &Handle, stick: Stick, kind: Kind, aim: &mut teleport_aim::AimFilter, now: u64) -> Option<(Preview, bool)> {
     let (start, forward) = origin(player, kind)?;
     let mut rays = scene_rays()?;
     // SAFETY: read the current character's live heading on the gameplay thread.
     let yaw = cvr_xr::tracking::cvr_xr_hmd_yaw_rel_to_body() - unsafe { body_heading::cvr_body_heading_offset() };
     if let Kind::Point { side } = kind {
         let (hand, direction) = teleport_pointer(side)?;
+        let (hand, direction) = aim.ray(now, hand, direction);
         let range = cvr_settings::live_controls::TELEPORT_RANGE_M.load(std::sync::atomic::Ordering::Relaxed);
         let arc = teleport_aim::trace(start, hand, direction, range as f32, |a, b| rays(a, b, true))?;
-        let delta = [arc.target[0] - start[0], arc.target[1] - start[1]];
+        let delta = aim.request(now, [arc.target[0] - start[0], arc.target[1] - start[1]]);
         let hit = probe(start, delta, kind, true, rays);
-        let dest = hit.unwrap_or(arc.target);
+        let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
         let actual = [dest[0] - start[0], dest[1] - start[1]];
         let cue = teleport_aim::cue(actual, forward, yaw);
-        set_teleport_arc(hand, dest, arc.lift(dest), actual[0].hypot(actual[1]), hit.is_some(), cue);
-        return Some((Preview { start, dest, delta: actual, kind }, hit.is_some()));
+        set_teleport_arc(hand, dest, arc.lift(dest), actual[0].hypot(actual[1]), hit.is_some(), cue, forward);
+        return Some((
+            Preview {
+                start,
+                dest,
+                delta: actual,
+                kind,
+            },
+            hit.is_some(),
+        ));
     }
+    *aim = Default::default();
     let delta = kind.delta(stick, forward, yaw)?;
     let hit = probe(start, delta, kind, true, rays);
     let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
@@ -353,6 +426,8 @@ pub(super) fn tick() {
     let player = belt::player();
     let id = player.instance as usize;
     if id != state.player {
+        workspot_camera::publish(None);
+        super::dialogue_input::reset();
         cvr_body::comfort_skip::publish(cvr_body::comfort_skip::Segment::None);
         state = State {
             player: id,
@@ -366,7 +441,8 @@ pub(super) fn tick() {
     comfort::set_route(next);
     let input = teleport::read_input();
     let lost_hand = matches!(state.preview, Some(Preview { kind: Kind::Point { side }, .. }) if teleport_pointer(side).is_none());
-    if !next.can_aim() || input.stick.is_none() || !tracking_live() || lost_hand {
+    if !next.can_aim() || state.skip.dialogue || state.workspot == Some(true) || input.stick.is_none() || !tracking_live() || lost_hand {
+        state.aim = Default::default();
         state.gesture = Gesture::default();
         state.preview = None;
         set_teleport_marker(None);
@@ -377,6 +453,7 @@ pub(super) fn tick() {
     let covered = blink().covered(now);
     match state.gesture.advance(now, input, covered) {
         Action::Hide => {
+            state.aim = Default::default();
             if state.preview.is_some() {
                 blink().cancel();
             }
@@ -384,9 +461,10 @@ pub(super) fn tick() {
             set_teleport_marker(None);
         }
         Action::Preview(stick) => {
-            state.preview = match preview(&player, stick, input.kind) {
+            state.preview = match preview(&player, stick, input.kind, &mut state.aim, now) {
                 Some((p, valid)) => valid.then_some(p),
                 None => {
+                    state.aim = Default::default();
                     set_teleport_marker(None);
                     None
                 }
@@ -394,6 +472,7 @@ pub(super) fn tick() {
         }
         Action::Keep => {}
         Action::CloseEyes => {
+            state.aim = Default::default();
             set_teleport_marker(None);
             if state.preview.is_some() {
                 blink().close(now);

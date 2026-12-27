@@ -1030,6 +1030,7 @@ pub unsafe extern "C" fn cvr_persist_live_controls_ui_state(state: *const LiveCo
     );
     o.i(c"xr_teleport_hand_aim=%d\n", b(cvr_settings::live_controls::TELEPORT_HAND_AIM.load(Relaxed)));
     o.i(c"xr_teleport_range_m=%d\n", cvr_settings::live_controls::TELEPORT_RANGE_M.load(Relaxed));
+    o.i(c"xr_comfort_workspot_snap=%d\n", b(cvr_settings::live_controls::WORKSPOT_SNAP.load(Relaxed)));
     o.i(c"xr_comfort_skip_hold=%d\n", b(cvr_settings::live_controls::SKIP_HOLD.load(Relaxed)));
     o.i(c"xr_comfort_motion_warnings=%d\n", b(cvr_settings::live_controls::MOTION_WARNINGS.load(Relaxed)));
     o.i(

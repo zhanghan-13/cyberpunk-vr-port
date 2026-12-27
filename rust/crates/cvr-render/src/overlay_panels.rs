@@ -2920,7 +2920,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         );
         if st.xrMovementSpeedMode == 2 {
             use cvr_body::comfort_skip::{self, Segment};
-            use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD, TELEPORT_HAND_AIM, TELEPORT_RANGE_M};
+            use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD, TELEPORT_HAND_AIM, TELEPORT_RANGE_M, WORKSPOT_SNAP};
             use std::sync::atomic::Ordering::Relaxed;
             let mut aim = i32::from(TELEPORT_HAND_AIM.load(Relaxed));
             if ui::combo_z(c"Teleport aim", &mut aim, b"Move stick (360 degrees)\0Point with controller\0\0") {
@@ -2947,12 +2947,18 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
                 st.xrHeadOffsetZ = 0.;
                 changed = true;
             }
+            let mut workspot = WORKSPOT_SNAP.load(Relaxed);
+            if ui::checkbox(c"Snap view when sitting or standing up", &mut workspot) {
+                WORKSPOT_SNAP.store(workspot, Relaxed);
+                changed = true;
+            }
+            ui::tooltip(c"Hold the view in place during detected seating transitions, then snap to the new position. The scene keeps playing in VR.");
             let mut shortcut = SKIP_HOLD.load(Relaxed);
             if ui::checkbox(c"Hold Menu to skip", &mut shortcut) {
                 SKIP_HOLD.store(shortcut, Relaxed);
                 changed = true;
             }
-            ui::tooltip(c"Hold the controller Menu button for 0.6 s. Tap to pause. Skip only when available. No automatic skip.");
+            ui::tooltip(c"Press B to skip when available or hold Menu for 0.6 s. Tap Menu to pause. With dialogue choices, move the stick up or down and press A or X.");
             let mut warn = MOTION_WARNINGS.load(Relaxed);
             if ui::checkbox(c"Warn about continuous motion", &mut warn) {
                 MOTION_WARNINGS.store(warn, Relaxed);

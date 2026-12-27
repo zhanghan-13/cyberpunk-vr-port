@@ -127,6 +127,7 @@ mod dev_cmd;
 mod comfort_ride;
 mod comfort_skip;
 mod comfort_travel;
+mod dialogue_input;
 mod teleport;
 mod teleport_water;
 mod dev_devices;

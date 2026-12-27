@@ -20,6 +20,7 @@
 //! taken-over context through VRCameraBridgeContext) stay the Lua host's.
 use crate::script_call::{call_handle, call_native, method, method_typed, Value};
 use cvr_host::log;
+use cvr_rig::vrik::workspot_camera::publish_story_camera;
 use red4ext_abi::cname::CName;
 use red4ext_abi::cstring::CString;
 use red4ext_abi::handle::Handle;
@@ -370,7 +371,14 @@ fn scene_camera_position(si: &Handle) -> Option<[f32; 3]> {
     (v[0].abs() + v[1].abs() + v[2].abs() > 1.0).then_some(v)
 }
 fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
-    let bd = m::<bool>(&scriptable_system("BraindanceSystem"), "GetIsInBraindance", &[]).unwrap_or(false);
+    let reported = m::<bool>(&scriptable_system("BraindanceSystem"), "GetIsInBraindance", &[]).ok();
+    let bd = reported.unwrap_or(false);
+    // The original scene gate also serves braindances. Grant the seat filter
+    // a separate lease only after a positive identification of an ordinary scene.
+    let story = reported == Some(false) && controlled.is_null() && !p.is_null();
+    if !story {
+        publish_story_camera(false);
+    }
     // A braindance is a 500 ms lease, renewed every frame; its end is sent once.
     if bd || s.last_bd != Some(false) {
         native("VRInBraindance", &[Value::Int32(i32::from(bd))]);
@@ -413,6 +421,7 @@ fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
         s.last_remote_on = None;
     }
     if !on {
+        publish_story_camera(false);
         if s.last_scene_on != Some(false) {
             native("VRBraindance", &[Value::Int32(0), Value::Float(0.0)]);
             native("VRSceneCamera", &no_scene);
@@ -434,11 +443,15 @@ fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
             .then(|| scene_camera_position(&si).zip(m::<[f32; 4]>(&si, "GetSceneSystemCameraLastCameraOrientation", &[]).ok()))
             .flatten();
         match pose {
-            Some((v, q)) => native(
-                "VRSceneCamera",
-                &[Value::Int32(1), Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2]), Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])],
-            ),
+            Some((v, q)) => {
+                let args = [Value::Int32(1), Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2]), Value::Float(q[0]), Value::Float(q[1]), Value::Float(q[2]), Value::Float(q[3])];
+                // SAFETY: the same scene-pose native on the main thread; check its acknowledgement.
+                let accepted = unsafe { call_native::<i32>("VRSceneCamera", &args) } == Some(1);
+                let norm = q.iter().map(|x| x * x).sum::<f32>();
+                publish_story_camera(story && accepted && norm > 0.9 && norm < 1.1);
+            }
             None => {
+                publish_story_camera(false);
                 native("VRSceneCamera", &no_scene);
                 // Outside a true Braindance, once the scene releases camera control do not keep `g_bdActive=1`
                 // alive during the `scene_cam_lost` debounce tail with `g_bdScenePoseValid=0` (prevents a
@@ -450,6 +463,8 @@ fn publish_braindance(s: &mut State, p: &Handle, controlled: &Handle, dt: f64) {
                 }
             }
         }
+    } else {
+        publish_story_camera(false);
     }
     native("VRBdSceneFov", &[Value::Float(active_fov)]);
     native("VRBraindance", &[Value::Int32(1), Value::Float(active_fov)]);
@@ -852,6 +867,7 @@ pub(super) fn dev_window(frame: [f32; 2]) {
 }
 /// Drop cached UI/camera handles without script calls before world teardown.
 pub(in crate::mechanics) fn detach() {
+    publish_story_camera(false);
     let old = {
         let mut g = STATE.lock().unwrap_or_else(|p| p.into_inner());
         g.as_mut().map(|s| {

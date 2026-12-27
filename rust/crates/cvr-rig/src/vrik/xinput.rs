@@ -495,6 +495,7 @@ pub extern "C" fn cvr_input_weapon_trigger_enabled() -> bool {
 
 #[derive(Default)]
 struct Merge {
+    dialogue: cvr_input::dialogue::State,
     ladder_assist: cvr_body::comfort::LadderAssist,
     teleport_combo: cvr_body::teleport::Combo,
     teleport_jump_held: bool,
@@ -647,6 +648,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let st = &mut *state;
     let mut vr = VrController::default();
     if lc.xinput_hook == 0 || !super::xr_calls::controller_state(&mut vr) {
+        m.dialogue = Default::default();
         m.teleport_combo = Default::default();
         m.ladder_assist = Default::default();
         cvr_body::teleport::publish(None);
@@ -734,8 +736,47 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     if m.teleport_jump_held {
         vr.buttons &= !0x1000;
     }
+    // Dialogue must see real controller presses, before Reach can synthesize X or
+    // the vehicle, clue, reload and teleport paths can claim their normal buttons.
+    let menu_capture = cvr_cpp_vrmenu_captures_buttons();
+    let map_sticks = super::vr_menu::map_stick_capture();
+    let ui_popup_open = cvr_cpp_ui_popup_open() != 0;
+    let keypad_input = cvr_cpp_keypad_input_active();
+    let menu_mode = cvr_cpp_menu_mode();
+    let gameplay_screen = menu_mode == 0 && !keypad_input;
+    let in_braindance = cvr_cpp_in_braindance();
+    let sh_dev = cvr_cpp_shot_shared();
+    let device_screen = !sh_dev.is_null() && core::ptr::read_volatile((sh_dev as *const u32).add(K_DEVICE_SCREEN_OPEN)) != 0;
+    let scanner_vision = cvr_input_scanner_vision();
+    let scanner_active = scanner_vision == 1 && menu_mode == 0;
+    let now = cvr_body::teleport::now_ms();
+    let context = if gameplay_screen && !menu_capture && !map_sticks && !ui_popup_open && !device_screen
+        && !scanner_active && !in_braindance && !cvr_cpp_vrui_captures_input() && super::xr_calls::session_focused()
+    {
+        cvr_input::dialogue::current(now)
+    } else {
+        cvr_input::dialogue::Context::Idle
+    };
+    let dialogue = m.dialogue.sample(context, vr.buttons, [vr.left_thumb_x, vr.left_thumb_y], now);
+    let jump = jump && dialogue.mask & 0x1000 == 0;
+    vr.buttons &= !dialogue.mask;
+    if dialogue.mask & 0x2000 != 0 {
+        // A dual-wield reload reads the physical secondary button.
+        physical.buttons &= !(if left_handed && trades_buttons(lc.left_handed_bindings) { 0x8000 } else { 0x2000 });
+    }
+    if dialogue.stick {
+        vr.left_thumb_x = 0.0;
+        vr.left_thumb_y = 0.0;
+        vr.buttons &= !LEFT_THUMB;
+        // A buffered scanner pulse is not an explicit choice on the new hub.
+        m.apply_until = 0;
+        m.up_until = 0;
+        m.down_until = 0;
+        m.click_sprint = false;
+        m.detent_ms = 0.0;
+    }
     MENU_FACE_BUTTONS.store(u64::from(GetTickCount()) << 32 | u64::from(vr.buttons), Ordering::Relaxed);
-    if cvr_cpp_reach_use_held() {
+    if dialogue.mask & 0x4000 == 0 && cvr_cpp_reach_use_held() {
         vr.buttons |= 0x4000;
     }
     cvr_cpp_cyberware_chord_dispatch();
@@ -777,8 +818,6 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         return r;
     }
     let hand_input = physical;
-    let menu_capture = cvr_cpp_vrmenu_captures_buttons();
-    let map_sticks = super::vr_menu::map_stick_capture();
     let menu_scroll = menu_capture && !map_sticks && super::vr_menu::menu_scroll_capture();
     let b_down_now = (vr.buttons & 0x2000) != 0;
     if menu_capture {
@@ -848,11 +887,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     cvr_cpp_ladder_update_input(&physical);
     let on_ladder = cvr_cpp_ladder_active() && lc.ladder_grip_climb != 0;
 
-    let ui_popup_open = cvr_cpp_ui_popup_open() != 0;
     let port_owned: u16 = 0x0080 | if g_hasWeaponEquipped && !ui_popup_open { 0x2000 } else { 0 };
-    let keypad_input = cvr_cpp_keypad_input_active();
-    let menu_mode = cvr_cpp_menu_mode();
-    let gameplay_screen = menu_mode == 0 && !keypad_input;
     let bd_active = cvr_cpp_braindance_active();
     cvr_gestures_publish_input(
         hand_input.left_grip,
@@ -887,11 +922,6 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     }
 
     // MENU-ONLY: the grips stand in for the shoulders, a squeeze that starts inside the menu.
-    let in_braindance = cvr_cpp_in_braindance();
-    // Device screens need the right stick for list navigation and A to confirm.
-    // Cancel here, before either can be interpreted as a movement gesture.
-    let sh_dev = cvr_cpp_shot_shared();
-    let device_screen = !sh_dev.is_null() && core::ptr::read_volatile((sh_dev as *const u32).add(K_DEVICE_SCREEN_OPEN)) != 0;
     // Take only the movement stick, after the handedness swap and before the
     // fixed-speed tiers. In a vehicle (including car combat) it is also a pedal.
     let route = cvr_body::comfort::route();
@@ -905,7 +935,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let scripted = player_stick && !route.native_controls() && !settling
         && (route == cvr_body::comfort::Route::Scripted || cvr_body::comfort::cinematic(tier)
             || g_VRLocomotionState == 9 || bd_active);
-    let teleport = player_stick && !scripted && !route.native_controls();
+    let teleport = player_stick && !scripted && !route.native_controls() && !dialogue.stick;
     // A narrative camera can take the vanilla UI early return below. Keep
     // dialogue and skip buttons, but never pass a held aim through as walking.
     let hold_look = scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0;
@@ -965,7 +995,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         m.close_trigger_route();
         m.scanner_latch = false;
-        st.pad.buttons |= vr.buttons;
+        st.pad.buttons |= vr.buttons | dialogue.pad;
         if !keypad_input && (in_braindance || !bd_active) {
             st.pad.buttons |= grip_shoulders;
         }
@@ -1072,8 +1102,6 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let head_aim = cvr_anim_is_head_aim_weapon_active();
     let physical_cyberware = ((1..=3).contains(&cyberware_kind) || cyberware_kind == 5) && menu_mode == 0 && !head_aim;
     let wire_owns_grip = physical_cyberware && cyberware_kind == 3 && !on_ladder;
-    let scanner_vision = cvr_input_scanner_vision();
-    let scanner_active = scanner_vision == 1 && menu_mode == 0;
     let scanner_steals_rt = scanner_active && CyberpunkVR_ScannerTriggerTag != 0 && !g_isInVehicle;
     let firearm_trigger = g_VRBind == 4
         && gameplay_screen
@@ -1591,7 +1619,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
             let clicks = core::ptr::read_volatile(core::ptr::addr_of!(CyberpunkVR_LeftStickClicks));
             let clicked = m.clicks_seen >= 0 && clicks != m.clicks_seen;
             m.clicks_seen = clicks;
-            if sprint_mode == 1 && !teleport && !auto_ladder {
+            if sprint_mode == 1 && !teleport && !auto_ladder && !dialogue.stick {
                 // Keep click-sprint armed across dashes, slides (even if Cyberpunk lands in Crouch after a slide),
                 // jumps, and slight steering until the player genuinely stops pushing the stick forward.
                 let pushed = if analog_movement {
@@ -1748,7 +1776,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let stick_y = if analog_movement { vr.right_thumb_y } else { ry };
     let full_down = at_full_travel(stick_y, analog_movement, full, true);
     let full_up = at_full_travel(stick_y, analog_movement, full, false);
-    let crouch_allowed = !scripted && !auto_ladder && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
+    let crouch_allowed = !dialogue.stick && !scripted && !auto_ladder && !in_water && !g_isInVehicle && !device_screen && !scanner_active && !device_cam;
     let want_crouch = full_down && crouch_allowed;
     if want_crouch {
         ry = 0.0;
@@ -1765,7 +1793,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let dash_pulse;
     {
         let vehicle_dodge_ok = g_isInVehicle && g_hasWeaponEquipped && ROAD_WARRIOR_VEHICLE_DODGE.load(Ordering::Relaxed);
-        let allow_dash = !teleport && !scripted && !auto_ladder
+        let allow_dash = !dialogue.stick && !teleport && !scripted && !auto_ladder
             && CyberpunkVR_DashStickUp != 0 && !in_water && !scanner_active && !device_screen && !device_cam
             && (!g_isInVehicle || vehicle_dodge_ok) && menu_mode == 0;
         if allow_dash {
@@ -1884,7 +1912,9 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         }
         m.b_prev = b_down;
     }
-    st.pad.buttons |= synth;
+    // Deliver native dialogue actions last. In particular, a passenger's
+    // SceneFastForward (D-pad left) must not be converted to the radio.
+    st.pad.buttons |= synth | dialogue.pad;
     if diagnostics() {
         let t = tick();
         if scanner_hold != m.last_hold || (scanner_hold && t.wrapping_sub(m.scan_output) >= 250) {

@@ -8,18 +8,32 @@ const MAX_AGE: Duration = Duration::from_millis(200);
 const SIDES: usize = 24;
 const RING_LINES: usize = SIDES + 2;
 const ARC_STEPS: usize = 32;
-pub(crate) const MAX_LINES: usize = ARC_STEPS + RING_LINES + 6;
+// Outline of one shoe in the landing plane, heel to toe. Mirror for the other foot.
+const SOLE: [[f32; 2]; 10] = [
+    [-0.027, -0.105],
+    [0.027, -0.105],
+    [0.035, -0.06],
+    [0.026, -0.02],
+    [0.043, 0.045],
+    [0.035, 0.097],
+    [0., 0.12],
+    [-0.038, 0.105],
+    [-0.045, 0.042],
+    [-0.029, -0.04],
+];
+pub(crate) const MAX_LINES: usize = ARC_STEPS + RING_LINES + 6 + 2 * SOLE.len();
 pub(crate) const CUE_DEPTH: f32 = 1.65;
 
 #[derive(Clone, Copy)]
 struct Path {
     start: [f32; 3],
     lift: f32,
+    forward: [f32; 2],
     distance: [u8; 16],
 }
 
 impl Path {
-    fn new(start: [f32; 3], lift: f32, meters: f32) -> Option<Self> {
+    fn new(start: [f32; 3], lift: f32, meters: f32, forward: [f32; 2]) -> Option<Self> {
         if !start.iter().all(|p| p.is_finite()) || !lift.is_finite() || !meters.is_finite() || meters < 0.0 {
             return None;
         }
@@ -27,7 +41,16 @@ impl Path {
         // the launch point or the length of the parabolic path.
         let mut distance = [0; 16];
         write!(&mut distance[..15], "{meters:.1} m").ok()?;
-        Some(Self { start, lift, distance })
+        let length = forward[0].hypot(forward[1]);
+        if !(0.5..=1.5).contains(&length) {
+            return None;
+        }
+        Some(Self {
+            start,
+            lift,
+            distance,
+            forward: forward.map(|v| v / length),
+        })
     }
 }
 
@@ -49,8 +72,8 @@ pub fn set_teleport_marker(point: Option<([f32; 3], bool, [f32; 3])>) {
 }
 
 /// World-space launch and landing. The supplied lift multiplies t * (1 - t).
-pub fn set_teleport_arc(start: [f32; 3], dest: [f32; 3], lift: f32, meters: f32, valid: bool, cue: [f32; 3]) {
-    let marker = Path::new(start, lift, meters).and_then(|path| Marker::new(dest, valid, cue, Some(path)));
+pub fn set_teleport_arc(start: [f32; 3], dest: [f32; 3], lift: f32, meters: f32, valid: bool, cue: [f32; 3], forward: [f32; 2]) {
+    let marker = Path::new(start, lift, meters, forward).and_then(|path| Marker::new(dest, valid, cue, Some(path)));
     *TARGET.lock().unwrap_or_else(|e| e.into_inner()) = marker;
 }
 
@@ -61,10 +84,23 @@ pub(crate) fn current() -> Option<Marker> {
 
 impl Marker {
     fn new(at: [f32; 3], valid: bool, direction: [f32; 3], path: Option<Path>) -> Option<Self> {
-        at.iter().chain(&direction).all(|v| v.is_finite()).then(|| Self { at, direction, path, valid, updated: Instant::now() })
+        at.iter().chain(&direction).all(|v| v.is_finite()).then(|| Self {
+            at,
+            direction,
+            path,
+            valid,
+            updated: Instant::now(),
+        })
+    }
+
+    pub fn label_point(&self) -> [f32; 3] {
+        [self.at[0], self.at[1], self.at[2] + 0.30]
     }
 
     pub fn distance(&self) -> Option<&CStr> {
+        if !self.valid {
+            return None;
+        }
         CStr::from_bytes_until_nul(&self.path.as_ref()?.distance).ok()
     }
 
@@ -99,6 +135,9 @@ impl Marker {
             }
             return;
         }
+        if self.path.is_some() {
+            return; // The arc and shoes are the guide, without a second HUD arrow.
+        }
         let mut arrow = |start: f32, x: f32, z: f32| {
             let length = x.hypot(z);
             if length < 0.01 {
@@ -123,6 +162,21 @@ impl Marker {
     pub fn lines(&self, mut line: impl FnMut([f32; 3], [f32; 3])) {
         let [x, y, z] = self.at;
         let point = |dx, dy| [x + dx, y + dy, z + 0.02];
+        if let Some(path) = self.path.filter(|_| self.valid) {
+            let [fx, fy] = path.forward;
+            for side in [-1., 1.] {
+                let shoe = |[x, y]: [f32; 2]| {
+                    let x = side * (0.068 + x);
+                    point(fy * x + fx * y, fy * y - fx * x)
+                };
+                let mut previous = shoe(SOLE[SOLE.len() - 1]);
+                for sample in SOLE {
+                    let next = shoe(sample);
+                    line(previous, next);
+                    previous = next;
+                }
+            }
+        }
         let start = point(0.18, 0.0);
         let mut prev = start;
         for i in 1..SIDES {
@@ -148,8 +202,9 @@ mod tests {
     fn arc_matches_the_requested_lift_landing_and_independent_player_distance() {
         let start = [0., 0., 3.];
         let dest = [4., 2., 1.];
-        let marker = Marker::new(dest, true, [1., 0., -1.], Path::new(start, 4.0, 2.56)).unwrap();
+        let marker = Marker::new(dest, true, [1., 0., -1.], Path::new(start, 4.0, 2.56, [0., 1.])).unwrap();
         assert_eq!(marker.distance().unwrap().to_bytes(), b"2.6 m");
+        assert_eq!(marker.label_point(), [4., 2., 1.3]);
         let mut lines = Vec::new();
         marker.arc(|a, b| lines.push((a, b)));
         assert_eq!(lines.len(), ARC_STEPS);
@@ -158,6 +213,7 @@ mod tests {
         assert_eq!(lines.last().unwrap().1, dest);
         assert!(lines.windows(2).all(|w| w[0].1 == w[1].0));
         marker.lines(|a, b| lines.push((a, b)));
+        assert_eq!(lines.len(), ARC_STEPS + SIDES + 2 * SOLE.len());
         marker.cue(|a, b| lines.push((a, b)));
         assert!(lines.len() <= MAX_LINES);
     }
@@ -165,9 +221,10 @@ mod tests {
     #[test]
     fn rejected_arc_is_dashed_all_the_way_to_the_crossed_landing() {
         let dest = [0., -4., 0.];
-        let marker = Marker::new(dest, false, [0.; 3], Path::new([0.; 3], 1.0, 4.0)).unwrap();
+        let marker = Marker::new(dest, false, [0.; 3], Path::new([0.; 3], 1.0, 4.0, [0., 1.])).unwrap();
         let mut lines = Vec::new();
         marker.arc(|a, b| lines.push((a, b)));
+        assert!(marker.distance().is_none());
         assert_eq!(lines.len(), ARC_STEPS - ARC_STEPS / 3);
         assert_eq!(lines.last().unwrap().1, dest);
         assert_eq!(lines.windows(2).filter(|w| w[0].1 != w[1].0).count(), ARC_STEPS / 3);
@@ -220,16 +277,16 @@ mod tests {
 
     #[test]
     fn cancelled_invalid_and_stale_publications_disappear() {
-        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3]);
+        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3], [0., 1.]);
         assert!(current().unwrap().path.is_some());
         set_teleport_marker(Some(([1.0; 3], false, [0.; 3])));
         assert!(!current().unwrap().valid);
         assert!(current().unwrap().distance().is_none());
-        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3]);
+        set_teleport_arc([0.; 3], [1.; 3], 1., 1.7, true, [0.; 3], [0., 1.]);
         set_teleport_marker(None);
         assert!(current().is_none());
         for (start, lift, meters) in [([f32::NAN; 3], 1., 2.), ([1.; 3], f32::INFINITY, 2.), ([1.; 3], 1., -1.)] {
-            set_teleport_arc(start, [2.; 3], lift, meters, true, [0.; 3]);
+            set_teleport_arc(start, [2.; 3], lift, meters, true, [0.; 3], [0., 1.]);
             assert!(current().is_none());
         }
         set_teleport_marker(Some(([f32::NAN; 3], true, [0.; 3])));

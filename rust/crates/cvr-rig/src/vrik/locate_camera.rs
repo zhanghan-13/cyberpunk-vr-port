@@ -139,6 +139,7 @@ extern "C" {
     fn cvr_bd_push_owns_composition() -> bool;
     fn cvr_locate_owns_takeover() -> bool;
     fn cvr_cpp_device_cam_active() -> bool;
+    fn cvr_cpp_remote_cam_on() -> bool;
     fn cvr_cpp_pose_vehicle_state() -> i32;
     fn cvr_cpp_verbose_log() -> i32;
     fn cvr_cpp_xr_render_eye_index() -> i32;
@@ -714,6 +715,7 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
         let mut scene_pose = HeadPose::default();
         let mut scene_pose_id = 0u64;
         let mut scene_label_known = false;
+        let mut story_pose = false;
         if has_xr {
             // Hand the EXACT sample to the submit path, only when this site composes what gets written.
             if !compose_at_write || cvr_bd_push_owns_composition() {
@@ -966,10 +968,14 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                         scene_label_known = CyberpunkVR_OneSamplePerFrame != 0 && camera_pose_sequence != 0 && xr_pose.valid;
                     }
                 }
+                // A matched story lens also sets DeviceCamActive. A direct
+                // locate composition still uses this exact XR sample.
+                story_pose = bd_now && (scene_label_known || (!bd_use_write_site && camera_pose_sequence != 0 && xr_pose.valid));
             }
         }
 
         // In a menu, also skip the HMD POSITION injection: the map/menu must be a flat, static 2D panel.
+        let mut story_head = None;
         if has_xr && !menu_open {
             let pos_scale = 1.0 * cvr_camera_world_scale();
             let mut raw_cam_bake = [0.0f32; 3];
@@ -1062,8 +1068,15 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
             local_right -= consumed.x * pos_scale;
             local_forward -= consumed.y * pos_scale;
             let p = xr_pose.pos;
+            let residual = av((p[0] - consumed.x) * pos_scale, (-p[2] - consumed.y) * pos_scale, p[1] * pos_scale);
+            if story_pose && !g_isInVehicle && veh_state == 0 && !scene_owned && !cvr_cpp_remote_cam_on()
+                && CyberpunkVR_HeadTranslationInPatch != 0 && CyberpunkVR_BdPushBase != 0 && CyberpunkVR_BdIpdInLocate != 0
+                && CyberpunkVR_BdPushTransform == 1
+            {
+                story_head = Some([residual.x, residual.y, residual.z]);
+            }
             let delta = compose_view_translation(
-                av((p[0] - consumed.x) * pos_scale, (-p[2] - consumed.y) * pos_scale, p[1] * pos_scale),
+                residual,
                 &anchor,
                 anchor.tracking_yaw,
                 anchor.model_yaw,
@@ -1178,6 +1191,27 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                 *pos_fp = (*pos_fp).wrapping_add(((ox * cy - oy * sy) * 131072.0) as i32);
                 *pos_fp.add(1) = (*pos_fp.add(1)).wrapping_add(((ox * sy + oy * cy) * 131072.0) as i32);
                 *pos_fp.add(2) = (*pos_fp.add(2)).wrapping_add((oz * 131072.0) as i32);
+            }
+        }
+        // Ordinary SceneGate playback bypasses PatchCamera's translation.
+        // Use the same pre-IPD centre for MAIN and the existing VRCAM push.
+        // The scene keeps its own orientation and pose label throughout.
+        if let Some(head) = story_head.filter(|_| cvr_bd_push_owns_composition()) {
+            let raw = [*pos_fp, *pos_fp.add(1), *pos_fp.add(2)];
+            if let Some(yaw) = composition_base_yaw(&camera_q, &xr_pose.ori) {
+                if let Some((base, [x, y, z])) = super::workspot_camera::story(
+                    cvr_roomscale_player_identity(),
+                    xr_pose.origin_serial,
+                    camera_pose_sequence,
+                    g_sceneTier.load(Ordering::Relaxed) == 4,
+                    raw,
+                    head,
+                ) {
+                    let lean = rotate_anchor_yaw(av(x, y, z), yaw);
+                    for (i, m) in [lean.x, lean.y, lean.z].into_iter().enumerate() {
+                        *pos_fp.add(i) = base[i].wrapping_add((m * 131072.0) as i32);
+                    }
+                }
             }
         }
         let rendered_pos_fp = [*pos_fp, *pos_fp.add(1), *pos_fp.add(2)];

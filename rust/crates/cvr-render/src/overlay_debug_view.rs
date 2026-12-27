@@ -140,11 +140,11 @@ pub extern "C" fn cvr_overlay_debug_view() {
     // both projections go directly into the side-by-side back buffer.
     let guide = if !engine_stereo && preview.is_some() { imgui::foreground_draw_list() } else { dl };
     let thickness = (display[1] * 0.0022).clamp(3.0, 7.0);
-    let label = preview.as_ref().and_then(|m| m.distance()).map(|text| {
+    let label = preview.as_ref().and_then(|m| m.distance().map(|text| (m.label_point(), text))).map(|(at, text)| {
         let font = imgui::font();
         let size = (display[1] * 0.025).clamp(22.0, 64.0);
         let extent = font.calc_text_size_a(size, f32::MAX, 0.0, text);
-        (text, font, size, extent)
+        (at, text, font, size, extent)
     });
     let rgt = camera_right(q);
     // SAFETY: a plain call.
@@ -209,10 +209,11 @@ pub extern "C" fn cvr_overlay_debug_view() {
             n += 1;
         }
         draw(&points[..n], tint);
-        // Keep the readout below the direction cue at the same binocular
-        // depth even when the landing point itself is off screen.
-        if let Some((text, font, size, [w, h])) = label {
-            if let Some([x, y]) = to_screen([-half * sign, teleport_marker::CUE_DEPTH, -0.63]) {
+        // Project the readout at the final validated landing in each eye.
+        // Never leave a wall distance floating in the middle of the HUD.
+        if let Some((at, text, font, size, [w, h])) = label {
+            let p = rotate([at[0] - e[0], at[1] - e[1], at[2] - e[2]], inverse);
+            if let Some([x, y]) = to_screen(p).filter(|_| p[1] > 0.22) {
                 let pos = [x - w * 0.5, y - h * 0.5];
                 let (px, py) = (size * 0.34, size * 0.15);
                 guide.rect_filled_rounded(

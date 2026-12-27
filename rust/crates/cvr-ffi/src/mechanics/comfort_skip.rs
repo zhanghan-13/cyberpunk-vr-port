@@ -16,6 +16,10 @@ use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) dialogue: bool,
+    next_choice_hint: u64,
+    next_permission_check: u64,
+    native_skip: bool,
     token: u64,
     since: u64,
     announced: bool,
@@ -43,6 +47,13 @@ fn ride_hint() {
     say(
         "请选择游戏里的「跳过行驶阶段」。乘车可能会晕。",
         "Choose Skip Ride in the game. The ride may cause discomfort.",
+    );
+}
+
+fn choice_hint() {
+    say(
+        "移动杆上下选择，松开回中后按 A 或 X 确认。",
+        "Move stick up or down to select. Centre it, then press A or X to confirm.",
     );
 }
 
@@ -86,8 +97,7 @@ fn choices_clear(player: &Handle) -> bool {
 fn can_forward(player: &Handle, segment: Segment, tier: i32) -> bool {
     if !matches!(segment, Segment::Scene | Segment::Passenger)
         || !cvr_engine::game_build::supported()
-        || live::cvr_cpp_device_cam_active()
-        || live::cvr_cpp_in_braindance()
+        || super::teleport::external_camera()
         || live::cvr_cpp_is_driving()
         || live::cvr_cpp_ui_popup_open() != 0
         || m::<bool>(player, "IsInCombat", &[]) != Ok(false)
@@ -98,7 +108,7 @@ fn can_forward(player: &Handle, segment: Segment, tier: i32) -> bool {
     // A staged on-foot scene can allow fast-forward before its HUD prompt.
     // In a vehicle require the game's actual permission hint as well.
     let hint = vr_perks::has_status_effect(player, "GameplayRestriction.FastForwardHintActive");
-    if !hint && !(segment == Segment::Scene && matches!(tier, 3 | 4)) {
+    if !hint && !(segment == Segment::Scene && matches!(tier, 2..=4)) {
         return false;
     }
     let si = interface();
@@ -141,6 +151,14 @@ fn category(motion: Motion, route: Route, tier: i32, driving: bool, prompt: bool
 
 impl State {
     pub(super) fn stop(&mut self) {
+        super::dialogue_input::reset();
+        self.dialogue = false;
+        self.native_skip = false;
+        self.next_permission_check = 0;
+        self.stop_request();
+    }
+
+    fn stop_request(&mut self) {
         self.trip = None;
         if self.fast_forward.take().is_some() {
             let si = interface();
@@ -194,16 +212,16 @@ impl State {
                 "驾驶可能会晕。可先停车下车，标点后用快旅代替驾驶。",
                 "Driving may cause discomfort. Park and exit to use fast travel near your map pin.",
             );
-        } else if can_forward(player, segment, tier) {
+        } else if self.native_skip || can_forward(player, segment, tier) {
             if SKIP_HOLD.load(Relaxed) {
                 say(
-                    "这段可能会晕。长按手柄菜单键 0.6 秒可请求跳过。",
-                    "Motion may cause discomfort. Hold Menu for 0.6 s to request a skip.",
+                    "这段可能会晕。按 B 请求跳过，或长按手柄菜单键 0.6 秒。",
+                    "Motion may cause discomfort. Press B to skip or hold Menu for 0.6 s.",
                 );
             } else {
                 say(
-                    "这段可能会晕。可在移动与舒适度中请求跳过。",
-                    "Motion may cause discomfort. Request a skip under Movement & Comfort.",
+                    "这段可能会晕。按 B 或在移动与舒适度中请求跳过。",
+                    "Motion may cause discomfort. Press B or request a skip under Movement & Comfort.",
                 );
             }
         } else {
@@ -218,21 +236,65 @@ impl State {
             && !super::menu_main::is_open()
             && !live::cvr_cpp_lobby_world_shown()
             && !player.is_null();
-        let prompt =
-            ready && tier < 2 && route == Route::Foot && vr_perks::has_status_effect(player, "GameplayRestriction.FastForwardHintActive");
+        let prompt = ready && !motion.native_only && vr_perks::has_status_effect(player, "GameplayRestriction.FastForwardHintActive");
         let segment = if ready {
             category(motion, route, tier, live::cvr_cpp_is_driving(), prompt)
         } else {
             Segment::None
         };
-        let token = input::publish(segment);
+        // The native skip button only sends a player press. A Menu
+        // fast-forward request still needs a fresh, stricter check below.
+        let live_input = ready
+            && !motion.native_only
+            && live::cvr_cpp_ui_popup_open() == 0
+            && boards::in_menu_cached(player).ok() == Some(Some(false))
+            && super::game_paused() == Ok(false);
+        if !live_input || !matches!(segment, Segment::Scene | Segment::Passenger) || self.fast_forward.is_some() {
+            self.native_skip = false;
+            self.next_permission_check = 0;
+        } else if now >= self.next_permission_check || Segment::from_token(self.token) != segment {
+            self.next_permission_check = now + 100;
+            self.native_skip = !super::teleport::external_camera()
+                && !live::cvr_cpp_is_driving()
+                && m::<bool>(player, "IsInCombat", &[]) == Ok(false)
+                && (prompt || (self.native_skip && active(&interface(), 0) == Some(true)) || can_forward(player, segment, tier));
+        }
+        let choosing = super::dialogue_input::update(player, live_input, self.native_skip);
+        if self.dialogue != choosing {
+            cvr_host::log!("[comfort] dialogue choices={choosing} tier={tier}\n");
+        }
+        // A reply can appear on foot at tier 1. It always takes precedence
+        // over teleport, map travel and any outstanding skip request.
+        let token = input::publish(if choosing { Segment::Scene } else { segment });
         if token != self.token {
-            self.stop();
+            self.stop_request();
             self.token = token;
             self.since = now;
             self.announced = false;
         }
         let request = input::take(token, now);
+        if choosing {
+            if !self.dialogue || self.fast_forward.is_some() || self.trip.is_some() {
+                self.stop_request();
+                cvr_body::teleport::publish(None);
+                cvr_body::teleport::blink().cancel();
+            }
+            if request || (!self.dialogue && now >= self.next_choice_hint) {
+                choice_hint();
+                self.next_choice_hint = now + 6000;
+            }
+            self.dialogue = true;
+            return;
+        }
+        if self.dialogue {
+            self.dialogue = false;
+            self.since = now;
+            self.announced = false;
+            self.next_permission_check = 0;
+            // A held Menu gesture from the choice must not skip the reply.
+            input::publish(Segment::None);
+            return;
+        }
         if request {
             // A movement preview must never survive a skip or a fast trip request.
             cvr_body::teleport::publish(None);

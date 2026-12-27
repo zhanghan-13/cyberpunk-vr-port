@@ -1376,6 +1376,8 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 CyberpunkVR_EngineCamPosValid = 1;
             }
             let body_base_before_vr = p;
+            let mut view_base = p;
+            let mut native_centre = p;
             let bd_exit_w = if cam_kind == 1 || cam_kind == 2 { bd_exit_translation_weight(bd_on_scene) } else { 1.0 };
             let want_main_here = cam_kind == 1 && CyberpunkVR_HeadTranslationInPatch != 0 && !bd_on_scene;
             let want_vrcam_here = cam_kind == 2
@@ -1436,6 +1438,28 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                 let mut eye_z = 0.0f32;
                 if cvr_cpp_fbt_camera_eye_height(&mut eye_z) {
                     p[2] = ((CyberpunkVR_PlayerEntityPos[2] + eye_z) * 131072.0) as i32;
+                }
+                // Preserve the true camera/entity pair for the body solver.
+                // Only the rendered base can be held. Both eyes still use the
+                // live head delta, orientation, pose label and IPD below.
+                native_centre = p;
+                if !g_isInVehicle && veh_state_mount == 0 && !bd_active && !cvr_cpp_device_cam_active()
+                    && !scene_owned && !cvr_cpp_ladder_active() && orientation_written && translation_label_known
+                    && CyberpunkVR_VrcamPosFromMain != 3 && CyberpunkVR_VrcamHeadTranslation != 0
+                    && CyberpunkVR_HeadTranslationInPatch != 0 && GetMenuMode() == 0
+                {
+                    if let Some(base) = super::workspot_camera::sample(
+                        current_player,
+                        written_pose.origin_serial,
+                        written_pose_id,
+                        g_sceneTier.load(Ordering::Relaxed) == 4,
+                        (cam_kind == 1).then_some(body_base_before_vr),
+                    ) {
+                        view_base = base;
+                        for i in 0..3 {
+                            p[i] = base[i].wrapping_add(d[i]);
+                        }
+                    }
                 }
                 dirty = true;
                 if cam_kind == 2 {
@@ -1500,13 +1524,13 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                     cvr_pose_publish_setup(owner + 0xE0, owner, if cam_kind == 2 { 2 } else { 1 }, written_pose_id, &written_pose, false);
                 }
                 if position_written && cam_kind == 1 && !cvr_cpp_device_cam_active() && g_bdActive.load(Ordering::Relaxed) == 0 {
-                    cvr_camera_main_eye_centre_publish(&p, &centre_before_ipd, &body_base_before_vr);
+                    cvr_camera_main_eye_centre_publish(&p, &centre_before_ipd, &view_base);
                     if g_isInVehicle {
                         cvr_body_native_pair_invalidate();
                     } else if have_camera_owner && orientation_written && written_pose.valid && translation_label_known {
                         let stable = read_camera_owner_world(owner, player_now_reread()).is_some_and(|after| camera_owner_before.same_bytes(&after));
                         cvr_body_native_pair_publish(
-                            centre_before_ipd.as_ptr(),
+                            native_centre.as_ptr(),
                             body_base_before_vr.as_ptr(),
                             camera_owner_before.position.as_ptr(),
                             hq.as_ptr(),

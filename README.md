@@ -5,10 +5,14 @@
 > Single-player, PC 2.51 and port 0.3.2. In the F10 overlay choose **Controls → Movement & Comfort
 > → Movement mode → Comfort teleport**. Push the move stick forward, point that controller at
 > the landing, then release on green. Tilt down to shorten the arc. Pull back or click to cancel.
+> Footprints mark the checked destination. Near walls, the preview accounts for shoulder clearance
+> and can adjust a little to fit through a doorway.
 > The same panel offers 360° stick aiming, a pointer range limit and a seated eye height adjustment.
 > Hold Jump for a vault or push the turn stick up for a 1.5 m sidestep in the selected direction.
 > In water use the turn stick for depth. All gameplay stays in VR, including driving and ladders.
-> Hold the controller Menu button for 0.6 s to request a scene skip where allowed. To avoid driving,
+> In dialogue, flick the move stick up or down, centre it and press A or X to confirm. Where the
+> game offers a skip, use B or hold Menu for 0.6 s. Detected seating transitions snap the view
+> without interrupting the story. To avoid driving,
 > set a custom map pin on foot and hold Menu twice within 8 s to request travel to a nearby unlocked
 > station. No automatic dialogue choices or vehicle exits. [Offline checks](tools/comfort_tests/README.md)
 

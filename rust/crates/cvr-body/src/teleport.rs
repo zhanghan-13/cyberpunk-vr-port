@@ -330,10 +330,16 @@ impl Gesture {
             } => {
                 if neutral {
                     let since = *released.get_or_insert(now);
-                    let minimum = if matches!(kind, Kind::Point { .. }) { 100 } else { 80 };
+                    // A quick deliberate point needs two samples. A lone
+                    // sample still has the longer accidental-tap guard.
+                    let (minimum, release) = if matches!(kind, Kind::Point { .. }) {
+                        (if *preview > *start { 65 } else { 100 }, 32)
+                    } else {
+                        (80, 45)
+                    };
                     if since - *start < minimum {
                         self.phase = Blocked;
-                    } else if now - since >= 45 {
+                    } else if now - since >= release {
                         self.phase = Closing(now);
                         return Action::CloseEyes;
                     } else {
@@ -547,6 +553,20 @@ mod tests {
         tap.advance(10, neutral, false);
         tap.advance(20, forward, false);
         assert_eq!(tap.advance(110, neutral, false), Hide);
+    }
+
+    #[test]
+    fn a_quick_point_needs_a_second_preview_before_release() {
+        let mut g = Gesture::default();
+        let point = |axis| Input { kind: Kind::Point { side: 0 }, ..sample(axis) };
+        assert_eq!(g.advance(0, point(0.), false), Hide);
+        assert_eq!(g.advance(10, point(1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(45, point(1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(77, point(0.), false), Keep);
+        assert_eq!(g.advance(108, point(0.), false), Keep);
+        assert_eq!(g.advance(109, point(0.), false), CloseEyes);
+        assert_eq!(g.advance(120, point(0.), true), Commit);
+        assert_eq!(g.advance(140, point(0.), true), Hide);
     }
 
     #[test]

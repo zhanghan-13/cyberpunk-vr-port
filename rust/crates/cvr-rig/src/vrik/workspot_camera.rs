@@ -1,0 +1,48 @@
+//! Pass only game-thread eligibility to the camera hook. Camera callbacks
+//! never call game scripts or touch the player's transform.
+use cvr_camera::workspot::WorkspotCamera;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+static CAMERA: LazyLock<Mutex<WorkspotCamera>> = LazyLock::new(Default::default);
+static STORY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    // SAFETY: the plugin's clock hook or GetTickCount64.
+    unsafe { super::gestures::now_ms() }
+}
+
+/// The ordinary story gate and braindance playback share one engine flag.
+/// Require a fresh, acknowledged non-braindance pose from the camera bridge.
+pub fn publish_story_camera(confirmed: bool) {
+    STORY_UNTIL.store(if confirmed { now_ms().saturating_add(200) } else { 0 }, Ordering::Release);
+}
+
+pub fn story_camera() -> bool {
+    let until = STORY_UNTIL.load(Ordering::Acquire);
+    until != 0 && now_ms() < until && !super::remote_camera::cvr_in_braindance()
+}
+
+/// Publish each gameplay tick. Some(false) is eligible outside a workspot.
+/// None resets the observation and any active hold, including on menu entry.
+pub fn publish(workspot: Option<bool>) {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).publish(now_ms(), workspot);
+}
+
+pub(super) fn sample(player: usize, origin: u64, pose: u64, tier_four: bool, main: Option<[i32; 3]>) -> Option<[i32; 3]> {
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).sample(now_ms(), (player, origin), pose, tier_four, main)
+}
+
+pub(super) fn story(
+    player: usize,
+    origin: u64,
+    pose: u64,
+    tier_four: bool,
+    base: [i32; 3],
+    head: [f32; 3],
+) -> Option<([i32; 3], [f32; 3])> {
+    if !story_camera() {
+        return None;
+    }
+    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).story(now_ms(), (player, origin), pose, tier_four, base, head)
+}

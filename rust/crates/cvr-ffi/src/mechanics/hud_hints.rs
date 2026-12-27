@@ -934,8 +934,13 @@ fn dialog(s: &mut State) {
         }
         return;
     }
-    let first = dpad_modifier();
-    let stick = ours(if dpad_stick() == "left" { "ls_vertical" } else { "rs_vertical" });
+    // The comfort binding selects a reply directly. A modifier + turn stick
+    // hint here would tell the player to press two sticks instead.
+    let direct = matches!(cvr_input::dialogue::current(cvr_body::teleport::now_ms()), cvr_input::dialogue::Context::Choices(_));
+    let move_right = cvr_settings::lc!(xrLeftHanded) != 0
+        && cvr_input::handedness::trades_sticks(cvr_settings::lc!(xrLeftHandedBindings));
+    let first = if direct { ours(if move_right { "rs_vertical" } else { "ls_vertical" }) } else { dpad_modifier() };
+    let stick = (!direct).then(|| ours(if dpad_stick() == "left" { "ls_vertical" } else { "rs_vertical" }));
     // the choices' own glyph (a choice row's input display), for the size and the colour
     let icon = find(&hub_root, "inputIcon", 8);
     // the choices show a key (the keyboard's F) or the controller has a D-pad of its own: no chord beside them
@@ -954,7 +959,7 @@ fn dialog(s: &mut State) {
     let big = size * HINT_SCALE;
     let top = size * 1.5 - big / 2.0;
     let stale = s.dialog_hint.as_ref().is_none_or(|(hint, parent)| {
-        *parent != hub_root.instance as usize || hint.glyphs.0 != first || hint.glyphs.1.as_ref() != Some(&stick)
+        *parent != hub_root.instance as usize || hint.glyphs.0 != first || hint.glyphs.1 != stick
     });
     if stale {
         if let Some((old, _)) = s.dialog_hint.take() {
@@ -967,23 +972,22 @@ fn dialog(s: &mut State) {
         let gap = size * 0.4;
         let holder = find(&hub_root, "dpadFlex", 0);
         let hint = if holder.is_null() {
-            let hint = chord(&hub_root, &first, Some(&stick), big, big, HUD_COLOUR);
+            let hint = chord(&hub_root, &first, stick.as_ref(), big, big, HUD_COLOUR);
             m::<()>(&hub_root, "ReorderChild", &[Value::Handle(&hint.canvas), Value::Int32(0)]);
             ink::margin(&hint.canvas, -(hint.width + gap), top, gap, 0.0);
             hint
         } else {
-            let hint = chord(&holder, &first, Some(&stick), big, big, HUD_COLOUR);
+            let hint = chord(&holder, &first, stick.as_ref(), big, big, HUD_COLOUR);
             set_anchor(&hint.canvas, "TopRight", [1.0, 0.0]);
             ink::margin(&hint.canvas, 0.0, top, gap * 0.5, 0.0);
             hint
         };
+        if direct {
+            ink::visible(&hint.plus, false);
+        }
         if s.said < 24 {
             s.said += 1;
-            cvr_host::vlog!(
-                "[hud-hints] dialogue: {choices} choices, the hint ({} + {}) out to the left of the hub, {big:.0} units\n",
-                first.part,
-                stick.part
-            );
+            cvr_host::vlog!("[hud-hints] dialogue: {choices} choices, direct={direct}, first={}\n", first.part);
         }
         s.dialog_hint = Some((hint, hub_root.instance as usize));
     }

@@ -5,6 +5,63 @@ const SPEED: f32 = 10.0;
 const HALF_GRAVITY: f32 = 4.905;
 const STEP: f32 = 0.075;
 
+/// Stabilise the *request*, never a cached permission to teleport. Even when a
+/// wrist tremor is filtered, ground and obstruction queries still run each time.
+#[derive(Default)]
+pub struct AimFilter {
+    last: Option<(u64, Point, Point)>,
+    target: Option<[f32; 2]>,
+    extension: Option<u64>,
+}
+
+impl AimFilter {
+    pub fn ray(&mut self, now: u64, hand: Point, direction: Point) -> (Point, Point) {
+        let mut ray = (hand, direction);
+        if let Some((at, p, d)) = self.last {
+            let displacement = |a: Point, b: Point| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+            let dt = now.saturating_sub(at);
+            let change = displacement(direction, d);
+            if dt <= 110 && displacement(hand, p) < 0.08 && change < 0.065 {
+                // Small movements near a surface get damping. A large sweep
+                // or snap turn immediately follows the new hand pose.
+                let weight = (dt as f32 / 110. + change * 10.).clamp(0.28, 1.);
+                let blend = |a: Point, b: Point| core::array::from_fn(|i| a[i] + weight * (b[i] - a[i]));
+                let dir: Point = blend(d, direction);
+                let norm = dir.iter().map(|v| v * v).sum::<f32>().sqrt();
+                ray = (blend(p, hand), dir.map(|v| v / norm));
+            } else {
+                self.target = None;
+                self.extension = None;
+            }
+        }
+        self.last = Some((now, ray.0, ray.1));
+        ray
+    }
+
+    pub fn request(&mut self, now: u64, delta: [f32; 2]) -> [f32; 2] {
+        if let Some([x, y]) = self.target {
+            let [u, v] = delta;
+            let before = x.hypot(y);
+            let after = u.hypot(v);
+            let along = x * u + y * v;
+            // Sliding past a wall edge can expose a distant floor for one
+            // sample. Only debounce an extension, never a nearer obstruction.
+            if after > before + 0.7 && along > before * after * 0.998 {
+                let first = *self.extension.get_or_insert(now);
+                if now.saturating_sub(first) < 60 {
+                    return [x, y];
+                }
+            } else if (x - u).hypot(y - v) < 0.026 {
+                self.extension = None;
+                return [x, y];
+            }
+        }
+        self.extension = None;
+        self.target = Some(delta);
+        delta
+    }
+}
+
 pub struct Arc {
     pub hand: Point,
     pub target: Point,
@@ -96,6 +153,28 @@ pub fn cue(delta: [f32; 2], forward: [f32; 2], yaw: f32) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_edge_jitter_never_sticks_to_an_unseen_distant_floor() {
+        let mut f = AimFilter::default();
+        let hand = [-0.2, 0.3, 1.];
+        let direction = [0., 1., 0.];
+        f.ray(0, hand, direction);
+        let (_, damped) = f.ray(33, hand, [0.01, 0.99995, 0.]);
+        assert!(damped[0] > 0. && damped[0] < 0.006);
+        let near = [0., 1.5];
+        let far = [0., 9.0];
+        assert_eq!(f.request(33, near), near);
+        assert_eq!(f.request(68, [0.01, 1.51]), near);
+        assert_eq!(f.request(101, far), near);
+        assert_eq!(f.request(135, near), near);
+        assert_eq!(f.request(170, far), near);
+        assert_eq!(f.request(205, far), near);
+        assert_eq!(f.request(240, far), far);
+        assert_eq!(f.request(275, near), near);
+        f.ray(300, hand, [1., 0., 0.]);
+        assert_eq!(f.request(300, far), far);
+    }
 
     fn floor(a: Point, b: Point) -> Result<Option<Point>, ()> {
         Ok((b[2] <= 0.).then(|| core::array::from_fn(|i| a[i] + (b[i] - a[i]) * a[2] / (a[2] - b[2]))))

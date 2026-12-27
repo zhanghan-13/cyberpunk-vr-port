@@ -131,6 +131,7 @@ pub mod view_key;
 pub mod vrik_arming;
 pub mod weapon_aim;
 pub mod weapon_arm;
+pub mod workspot_camera;
 pub mod world_blend;
 pub mod world_touch;
 pub mod weapon_rig;

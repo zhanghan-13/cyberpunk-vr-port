@@ -8,6 +8,8 @@
 #![no_std]
 extern crate alloc;
 
+pub mod dialogue;
+
 /// MSVC `std::min(a, b)`: `b < a ? b : a`.
 #[inline(always)]
 pub fn cpp_min(a: f32, b: f32) -> f32 {

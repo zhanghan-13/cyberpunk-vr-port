@@ -288,6 +288,7 @@ pub static SKIP_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub static MOTION_WARNINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static TELEPORT_HAND_AIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub static TELEPORT_RANGE_M: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(12);
+pub static WORKSPOT_SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Preserve the original fixed (0) and analog (1) settings. Teleport (2)
 /// must be selected explicitly, so out-of-range values fall back to fixed.
@@ -1100,6 +1101,10 @@ pub unsafe fn parse_line(line: *const c_char, v: &mut LiveControlsValues, s: *mu
                 TELEPORT_RANGE_M.store(intValue.clamp(2, 12), std::sync::atomic::Ordering::Relaxed);
                 break 'line;
             }
+            if try_parse_int_key(line, c"xr_comfort_workspot_snap", &mut intValue) {
+                WORKSPOT_SNAP.store(intValue != 0, std::sync::atomic::Ordering::Relaxed);
+                break 'line;
+            }
             if try_parse_int_key(line, c"xr_comfort_skip_hold", &mut intValue) {
                 SKIP_HOLD.store(intValue == 1, std::sync::atomic::Ordering::Relaxed);
                 break 'line;
@@ -1410,6 +1415,19 @@ mod migration_tests {
     fn zeroed_values() -> LiveControlsValues {
         // SAFETY: plain numeric fields.
         unsafe { core::mem::zeroed() }
+    }
+
+    #[test]
+    fn workspot_snap_does_not_change_the_camera_offset() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut v = zeroed_values();
+        v.xrHeadOffsetZ = -0.087;
+        for (line, on) in [(c"xr_comfort_workspot_snap=0", false), (c"xr_comfort_workspot_snap = 1", true)] {
+            // SAFETY: parse one static ini line without a subsystem.
+            unsafe { parse_line(line.as_ptr(), &mut v, core::ptr::null_mut()) };
+            assert_eq!(WORKSPOT_SNAP.load(Relaxed), on);
+            assert_eq!(v.xrHeadOffsetZ, -0.087);
+        }
     }
 
     #[test]

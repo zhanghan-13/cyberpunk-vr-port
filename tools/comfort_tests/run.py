@@ -1,8 +1,9 @@
 """Offline regression checks. No game, OpenXR session or headset required."""
-from pathlib import Path
+import argparse
 import json
+from pathlib import Path
 import subprocess
-import sys
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 RUST = ROOT / "rust"
@@ -20,20 +21,40 @@ def check_wiring():
                 raise ValueError(f"{path} unexpectedly references {name}")
     locale = json.loads((CRATES / "cvr-ffi/src/mechanics/menu_locale.json").read_text(encoding="utf-8"))
     panels = (CRATES / "cvr-render/src/overlay_panels.rs").read_text(encoding="utf-8")
-    for key in ("Hold Menu to skip", "Warn about continuous motion", "Skip current section", "Fast travel near my map pin",
+    for key in ("Hold Menu to skip", "Snap view when sitting or standing up", "Warn about continuous motion", "Skip current section", "Fast travel near my map pin",
                 "Teleport aim", "Point with controller", "Pointer range limit", "Seated eye height offset", "Reset eye height offset"):
         if key not in panels or sum(key in json.dumps(table) for table in locale.values()) < 2:
             raise ValueError(f"Missing control or translation: {key}")
     parser = (CRATES / "cvr-settings/src/live_controls.rs").read_text(encoding="utf-8")
     writer = (CRATES / "cvr-render/src/live_controls_ui.rs").read_text(encoding="utf-8")
-    for key in ("xr_teleport_hand_aim", "xr_teleport_range_m", "xr_head_offset_z"):
+    for key in ("xr_teleport_hand_aim", "xr_teleport_range_m", "xr_head_offset_z", "xr_comfort_workspot_snap"):
         if key not in parser or key + "=" not in writer:
             raise ValueError(f"Missing setting: {key}")
     skip = (CRATES / "cvr-ffi/src/mechanics/comfort_skip.rs").read_text(encoding="utf-8")
     for name in ('blink().close', '"ChoiceApply"', '"Exit"', '"Teleport"'):
         if name in skip:
             raise ValueError(f"Unexpected skip side effect: {name}")
-    print("Immersive routing and localized skip, aim and height controls checked", flush=True)
+    print("Immersive routing and localized skip, aim, seating and height controls checked", flush=True)
+
+
+def check_input(path):
+    """Optional read-only check against the user's effective merged game bindings."""
+    contexts = ET.parse(path / "inputContexts.xml")
+    bindings = ET.parse(path / "inputUserMappings.xml")
+    actions = contexts.find(".//context[@name='InteractionActions']")
+    if actions is None:
+        raise ValueError("Missing InteractionActions context")
+    for action, button in (("ChoiceScrollUp", "DigitUp"), ("ChoiceScrollDown", "DigitDown"),
+                           ("ChoiceApply", "X_SQUARE"), ("SceneFastForward", "DigitLeft")):
+        entry = actions.find(f"action[@name='{action}']")
+        if entry is None:
+            raise ValueError(f"Missing action {action}")
+        mapping = entry.get("map")
+        if bindings.find(f".//mapping[@name='{mapping}']/button[@id='IK_Pad_{button}']") is None:
+            raise ValueError(f"{action} does not use the expected pad button {button}")
+        if contexts.find(f".//acceptedEvents[@action='{action}']/event[@name='BUTTON_PRESSED']") is None:
+            raise ValueError(f"{action} does not accept a button press")
+    print("Verified four dialogue and fast-forward actions against the installed input files", flush=True)
 
 
 def cargo(*args):
@@ -41,9 +62,15 @@ def cargo(*args):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wiring-only", action="store_true")
+    parser.add_argument("--input-dir", type=Path, help="Optional folder with merged game input XML")
+    args = parser.parse_args()
     check_wiring()
-    if "--wiring-only" not in sys.argv:
-        cargo("-p", "cvr-body", "-p", "cvr-xr", "-p", "cvr-settings", "-p", "cvr-rig", "--lib", "--")
+    if args.input_dir:
+        check_input(args.input_dir)
+    if not args.wiring_only:
+        cargo("-p", "cvr-body", "-p", "cvr-xr", "-p", "cvr-settings", "-p", "cvr-rig", "-p", "cvr-input", "-p", "cvr-camera", "--lib", "--")
         cargo("-p", "cvr-body", "--test", "comfort_teleport", "--")
         cargo("-p", "cvr-render", "--lib", "--", "teleport")
         cargo("-p", "cvr-ffi", "--features", "plugin,vrik", "--lib", "--", "comfort_")

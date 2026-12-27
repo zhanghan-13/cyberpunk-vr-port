@@ -237,10 +237,14 @@ pub(super) fn in_menu_cached(player: &Handle) -> Result<Option<bool>, String> {
     get::<bool>(&board, "GetBool", cached_field("UI_System", "IsInMenu")?).map(Some)
 }
 
+pub(super) fn ui_interactions_board(player: &Handle) -> Result<Handle, String> {
+    system_board_cached(player, "UIInteractions", |b| &mut b.ui_interactions)
+}
+
 /// The UIInteractions board's InteractionChoiceHub (FromVariant(ui:GetVariant(...))), from the player's cached board
 /// and the cached field id: Err(()) without the board, else its choices (None: no hub in it).
 pub(super) fn hub_choices_cached(player: &Handle) -> Result<Result<Option<u32>, ()>, String> {
-    let board = system_board_cached(player, "UIInteractions", |b| &mut b.ui_interactions)?;
+    let board = ui_interactions_board(player)?;
     if board.is_null() {
         return Ok(Err(()));
     }
