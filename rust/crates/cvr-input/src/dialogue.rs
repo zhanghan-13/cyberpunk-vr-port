@@ -90,6 +90,8 @@ pub fn scene_buttons(buttons: u16, dialogue_pad: u16, protect_exit: bool) -> u16
 pub struct StickClicks {
     ready: bool,
     pending: Option<(u64, u64)>,
+    together_since: Option<u64>,
+    skip_allowed: bool,
     pair: bool,
     right: bool,
     tapped_at: Option<u64>,
@@ -101,6 +103,7 @@ pub struct Clicks {
     pub pair: bool,
     pub right: bool,
     pub request: Option<u64>,
+    pub settings: bool,
     pub crouch: bool,
 }
 
@@ -124,25 +127,12 @@ impl StickClicks {
             self.ready = false;
             self.tapped_at = None;
             self.pending = None;
+            self.together_since = None;
         }
-        if !left && !right {
-            let crouch = can_crouch
-                && self
-                    .tapped_at
-                    .is_some_and(|at| now.saturating_sub(at) <= 400);
-            self.ready = live;
-            self.pair = false;
-            self.right = false;
-            self.tapped_at = None;
-            self.pending = None;
-            return Clicks {
-                crouch,
-                ..Default::default()
-            };
-        }
-        if self.ready {
+        if self.ready && (left || right) {
             self.ready = false;
-            self.pending = scene.filter(|_| allow_skip).map(|id| (id, now));
+            self.pending = scene.map(|id| (id, now));
+            self.skip_allowed = allow_skip;
             if right && !left && can_crouch {
                 self.right = true;
                 self.tapped_at = Some(now);
@@ -151,22 +141,40 @@ impl StickClicks {
         if !can_crouch || left {
             self.tapped_at = None;
         }
-        // A stick already held for the D-pad or another command cannot
-        // complete a skip later, even if tracking kept updating normally.
+        // The same gesture cannot skip and open settings. Wait for the
+        // first release before sending a short press to the game thread.
+        self.skip_allowed &= allow_skip;
         self.pending = self.pending.filter(|&(id, start)| {
-            allow_skip && scene == Some(id) && now.saturating_sub(start) <= 300
+            scene == Some(id) && (self.pair || now.saturating_sub(start) <= 300)
         });
-        let mut request = None;
         if left && right && scene.is_some() && !self.pair {
             self.pair = true;
-            request = self.pending.take().map(|(id, _)| id);
+            self.together_since = self.pending.map(|_| now);
         }
-        Clicks {
-            pair: self.pair,
-            right: self.right,
-            request,
-            crouch: false,
+        let mut out = Clicks::default();
+        if let Some(start) = self.together_since {
+            if self.pending.is_none() {
+                self.together_since = None;
+            } else if now.saturating_sub(start) >= 500 {
+                self.together_since = None;
+                self.pending = None;
+                out.settings = true;
+            } else if !left || !right {
+                self.together_since = None;
+                out.request = self.pending.take().filter(|_| self.skip_allowed).map(|(id, _)| id);
+            }
         }
+        if !left && !right {
+            out.crouch = can_crouch && self.tapped_at.is_some_and(|at| now.saturating_sub(at) <= 400);
+            self.ready = live;
+            self.pair = false;
+            self.right = false;
+            self.tapped_at = None;
+            self.pending = None;
+        }
+        out.pair = self.pair;
+        out.right = self.right;
+        out
     }
 }
 
@@ -296,9 +304,11 @@ mod tests {
                 press(10, first);
                 press(160, first);
                 let both = press(10 + delay, [true; 2]);
-                assert_eq!(both.request, expected);
+                assert!(both.request.is_none());
                 assert!(both.pair);
-                assert!(!press(325, [false; 2]).crouch);
+                let release = press(325, [false; 2]);
+                assert_eq!(release.request, expected);
+                assert!(!release.crouch);
             }
         }
     }
@@ -333,8 +343,10 @@ mod tests {
         assert!(step(10, [false, true]).right);
         assert!(step(75, [false; 2]).crouch);
         step(150, [false, true]);
-        assert_eq!(step(165, [true; 2]).request, Some(11));
-        assert!(!step(200, [false; 2]).crouch);
+        assert!(step(165, [true; 2]).request.is_none());
+        let release = step(200, [false; 2]);
+        assert_eq!(release.request, Some(11));
+        assert!(!release.crouch);
     }
 
     #[test]
@@ -358,7 +370,9 @@ mod tests {
             s.sample(0, [false; 2], true, Some(9), true, false);
             let a = s.sample(10, first, true, Some(9), true, false);
             let b = s.sample(40, [true; 2], true, Some(9), true, false);
-            assert_eq!(a.request.xor(b.request), Some(9));
+            assert!(a.request.is_none() && b.request.is_none());
+            let first_release = s.sample(55, [false, true], true, Some(9), true, false);
+            assert_eq!(first_release.request, Some(9));
             assert!(b.pair);
             for buttons in [[true, true], [false, true], [true, true], [true, false]] {
                 let out = s.sample(60, buttons, true, Some(10), true, false);
@@ -379,6 +393,33 @@ mod tests {
             s.sample(10, [true, false], live, Some(first), permitted, false);
             let out = s.sample(45, [true; 2], true, Some(1), true, false);
             assert!(out.pair && out.request.is_none());
+            assert!(s.sample(80, [false; 2], true, Some(1), true, false).request.is_none());
+        }
+    }
+
+    #[test]
+    fn hold_in_a_scene_opens_settings_once_without_skipping_or_crouching() {
+        for can_skip in [true, false] {
+            let mut s = StickClicks::default();
+            let mut step = |t, down| s.sample(t, [down; 2], true, Some(4), can_skip, true);
+            step(0, false);
+            for t in [10, 110, 210, 310, 410, 509, 510, 610] {
+                let out = step(t, true);
+                assert_eq!(out.settings, t == 510);
+                assert!(out.pair && out.request.is_none() && !out.crouch);
+            }
+            assert_eq!(step(640, false), Clicks::default());
+        }
+    }
+
+    #[test]
+    fn release_during_a_scene_change_or_lost_focus_does_nothing() {
+        for (live, token, can_skip) in [(false, 1, true), (true, 2, true), (true, 1, false)] {
+            let mut s = StickClicks::default();
+            s.sample(0, [false; 2], true, Some(1), true, false);
+            s.sample(10, [true; 2], true, Some(1), true, false);
+            let out = s.sample(140, [false; 2], live, Some(token), can_skip, false);
+            assert_eq!(out, Clicks::default());
         }
     }
 

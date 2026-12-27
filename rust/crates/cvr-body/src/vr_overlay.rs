@@ -476,8 +476,13 @@ impl State {
             && t.hands[1].stick_click;
         // The sticks are held back from the game until they are let go, as after a panel toggle.
         if self.chord.update(both, elapsed) {
-            self.menu_summon = true;
-            self.release_pending = true;
+            if visible() {
+                // Close the live panel without calling the other VR menu.
+                self.toggle();
+            } else {
+                self.menu_summon = true;
+                self.release_pending = true;
+            }
         }
         let now = now();
         // The idle Lua bridge only polls commands, so its last acknowledgement may be arbitrarily old while closed:

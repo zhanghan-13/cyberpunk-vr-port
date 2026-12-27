@@ -48,8 +48,8 @@ fn warning() {
 fn ride_hint(offer: comfort_ride::Offer) {
     if offer.direct() {
         say(
-            "可跳过行驶。请同时按下左右摇杆，或点「请求跳过乘车」。",
-            "Skip Ride available. Click both sticks together or use Request ride skip.",
+            "可跳过行驶。同时短按双杆请求跳过，长按半秒打开设置。",
+            "Skip Ride available. Tap both sticks to request it or hold for 0.5 s for settings.",
         );
     } else {
         say(
@@ -240,8 +240,8 @@ impl State {
                 );
             } else {
                 say(
-                    "同时按下左右摇杆请求跳过乘车。暂不可跳过时可短按菜单键暂停。",
-                    "Click both sticks to request a ride skip. Tap Menu to pause.",
+                    "同时短按双杆请求跳过乘车，长按半秒打开设置。",
+                    "Tap both sticks to request a ride skip. Hold for 0.5 s for settings.",
                 );
             }
         } else if segment == Segment::Driver {
@@ -252,8 +252,8 @@ impl State {
         } else if self.native_skip || can_forward(player, segment, tier) {
             if SKIP_HOLD.load(Relaxed) {
                 say(
-                    "这段可能会晕。按 B 或同时按下左右摇杆请求跳过。",
-                    "Motion may cause discomfort. Press B or both sticks to skip.",
+                    "这段可能会晕。按 B 或短按双杆请求跳过，长按双杆半秒打开设置。",
+                    "Motion may cause discomfort. Tap B or both sticks to skip. Hold both sticks for settings.",
                 );
             } else {
                 say(

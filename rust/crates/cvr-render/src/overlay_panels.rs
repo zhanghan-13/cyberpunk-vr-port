@@ -2983,10 +2983,10 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
             }
             ui::end_disabled();
             if segment == Segment::Passenger {
-                ui::tooltip(c"Press both sticks together to request a ride skip. If only dialogue can be skipped, use B. Never chooses a reply or exits the car.");
+                ui::tooltip(c"Tap both sticks to request a ride skip. Hold for 0.5 s to open settings. Use B for dialogue.");
                 use comfort_skip::RideStatus;
                 let description = match comfort_skip::ride_status(token) {
-                    RideStatus::Ready => c"Skip Ride available. Press both sticks together.",
+                    RideStatus::Ready => c"Skip Ride available. Tap both sticks together.",
                     RideStatus::Manual => c"Select Skip Ride in the game and follow the confirmation prompt.",
                     RideStatus::Reply => c"Choose a reply first. Move the stick, release, then press A or X.",
                     RideStatus::Dialogue => c"B skips a line. No ride skip detected yet.",
@@ -3136,7 +3136,7 @@ pub unsafe extern "C" fn cvr_draw_live_controls_controls(state: *mut LiveControl
         ui::tooltip(c"Magnifying scope lenses while moving: share of stabilised image (percent). Higher reduces flicker on lights and grates but softens slightly. 0 = off.");
         changed |= checkbox_int(c"Open the VR menu with a grip swipe", &mut st.xrMenuGesture);
         if st.xrMovementSpeedMode == 2 {
-            ui::tooltip(c"Hold right grip and sweep down for the VR menu. During rides and story prompts both clicks are reserved for skip. In free movement tap R3 to crouch.");
+            ui::tooltip(c"Hold both sticks for 0.5 s to open the VR menu. During rides or story prompts, hold for settings or tap to request a skip. Point and click with the trigger.");
         } else {
             ui::tooltip(c"Hold right grip and sweep straight down to open or close the VR menu.\nOff: only L3 + R3 (both sticks pressed) opens it. Ignored while holding a wheel, ladder, or item.");
         }

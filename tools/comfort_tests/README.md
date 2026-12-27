@@ -32,9 +32,15 @@ request, and loss of focus or an intervening choice cancels the request. Check
 that unsupported actions warn once and preserve the VR view. Confirm travel
 only after reviewing the station. Changing the waypoint should cancel it.
 
+Hold both stick buttons for half a second during a story prompt. Release both and
+verify that settings open once, with no skip or crouch. Point with the controller
+and click with its trigger, then repeat the hold to close. A short tap must not
+open the panel. Check that the landing ring changes colour without an explanatory
+pop-up or a controller pulse.
+
 Check a story car from both a neutral seated position and after a room-scale step. Confirm
 that each eye follows the seat, leaning still works, B never dismounts V, and a two-stick
-press can only activate an available ride skip. With multiple replies or no offer, the
+tap can only activate an available ride skip. With multiple replies or no offer, the
 request should explain what is available. Test a right-stick tap on foot, including with
 the left controller resting out of view. Check that a held grip still owns the gadget.
 Compare centred HUD corners to the original layout by toggling the comfort setting.

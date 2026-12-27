@@ -685,6 +685,11 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         if owned.pair || owned.right {
             ctrl.buttons &= !XB_RIGHT_THUMB;
         }
+        if owned.settings {
+            // The ordinary in-world menu blocks tier 3/4. Use the same
+            // controller-operated settings panel that F10 would request.
+            cvr_body::vr_overlay::cvr_vrui_toggle();
+        }
         if let Some(id) = owned.request {
             comfort_skip::request(id);
             log!("[comfort] both sticks requested a skip in {segment:?}\n");

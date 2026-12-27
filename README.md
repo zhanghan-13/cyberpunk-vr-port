@@ -2,7 +2,8 @@
 
 > **Experimental fork · Comfort teleport** · [中文说明与验证范围](docs/comfort-teleport.zh-CN.md)
 >
-> Single-player, PC 2.51 and port 0.3.2. In the F10 overlay choose **Controls → Movement & Comfort
+> Single-player, PC 2.51 and port 0.3.2. On foot, hold both stick clicks for 0.5 s.
+> Select the settings gear in the VR menu, then choose **Controls → Movement & Comfort
 > → Movement mode → Comfort teleport**. Push the move stick forward, point that controller at
 > the landing, then release on green. Tilt down to shorten the arc. Pull back or click to cancel.
 > Footprints mark the checked destination. Near walls, the preview accounts for shoulder clearance
@@ -11,8 +12,10 @@
 > Hold Jump for a vault or push the turn stick up for a 1.5 m sidestep in the selected direction.
 > In water use the turn stick for depth. All gameplay stays in VR, including driving and ladders.
 > In dialogue, flick the move stick up or down, centre it and press A or X to confirm. Where the
-> game offers a dialogue skip, press B. As a passenger, click both sticks together to request
-> Skip Ride. Only an unambiguous native ride option can be activated by this request. No queued
+> game offers a dialogue skip, press B. As a passenger, tap both sticks together to request
+> Skip Ride. During a ride or story prompt, hold both clicks for 0.5 s to open settings instead.
+> Point at an option and squeeze and release the trigger. Hold both clicks again to close.
+> Only an unambiguous native ride option can be activated by this request. No queued
 > skips, forced exits or automatic replies. Click and release the right stick to crouch on foot.
 > The HUD follows your head in a narrower area by default. Disable **Keep HUD and prompts in view**
 > to use your original layout. Detected seating transitions snap the view. To avoid driving,

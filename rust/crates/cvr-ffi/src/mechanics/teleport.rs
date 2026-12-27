@@ -30,8 +30,7 @@ struct State {
     preview: Option<Preview>,
     aim: teleport_aim::AimFilter,
     rejected: Option<(LandingFailure, u64)>,
-    next_hint: u64,
-    confirmed_by_touch: bool,
+    next_rejection_log: u64,
     router: Router,
     water_check: Option<(u64, bool)>,
     workspot: Option<bool>,
@@ -363,22 +362,6 @@ pub(super) fn status() -> String {
     format!("comfort {info}")
 }
 
-fn explain_rejection(reason: LandingFailure) -> (&'static str, &'static str) {
-    match reason {
-        LandingFailure::Range => ("落点太近或超出范围，请调整距离。", "Adjust the distance."),
-        LandingFailure::Ground => ("脚下缺少支撑，请往平台里面指。", "Aim farther inside the platform."),
-        LandingFailure::Slope => (
-            "高差过大。越过低障碍可按住 A 再推左杆。",
-            "Too steep. Hold Jump and move the stick for a short vault.",
-        ),
-        LandingFailure::Blocked => ("路线被挡住了，请稍微换个方向。", "Path blocked. Aim a little to the side."),
-        LandingFailure::Clearance => ("落点站立空间不足，请换到宽一点的位置。", "Not enough room to stand."),
-        LandingFailure::Query | LandingFailure::Budget => {
-            ("无法确认落点，请试近一点的位置。", "Could not verify landing. Try a closer point.")
-        }
-    }
-}
-
 impl State {
     fn walking_target(
         &mut self,
@@ -396,14 +379,10 @@ impl State {
                 self.aim.rejected();
                 let since = self.rejected.filter(|(r, _)| *r == reason).map_or(now, |(_, since)| since);
                 self.rejected = Some((reason, since));
-                // Do not interrupt aiming for a momentary red frame.
-                if now >= since + 420 && now >= self.next_hint {
-                    self.next_hint = now + 4500;
+                // Keep diagnostics in the log only, never on the headset.
+                if now >= since + 420 && now >= self.next_rejection_log {
+                    self.next_rejection_log = now + 4500;
                     cvr_host::log!("[comfort] landing rejected {reason:?} requested={:.2}m\n", delta[0].hypot(delta[1]));
-                    if cvr_settings::live_controls::MOTION_WARNINGS.load(std::sync::atomic::Ordering::Relaxed) {
-                        let (zh, en) = explain_rejection(reason);
-                        super::scanner_hud::say(if super::menu_data::language().starts_with("zh") { zh } else { en });
-                    }
                 }
                 None
             }
@@ -424,12 +403,6 @@ fn preview(player: &Handle, stick: Stick, kind: Kind, state: &mut State, now: u6
         let arc = teleport_aim::trace(start, hand, direction, range as f32, |a, b| rays(a, b, true))?;
         let delta = state.aim.request(now, [arc.target[0] - start[0], arc.target[1] - start[1]]);
         let hit = state.walking_target(start, delta, now, rays);
-        if hit.is_some() && !state.confirmed_by_touch {
-            // SAFETY: queue one low-priority pulse on the actual pointing
-            // hand. The common queue honours the user's haptics setting.
-            unsafe { cvr_rig::vrik::haptics::pulse(side as i32, 0.18, 22) };
-            state.confirmed_by_touch = true;
-        }
         let dest = hit.unwrap_or([start[0] + delta[0], start[1] + delta[1], start[2]]);
         let actual = [dest[0] - start[0], dest[1] - start[1]];
         let cue = teleport_aim::cue(actual, forward, yaw);
@@ -498,7 +471,6 @@ pub(super) fn tick() {
     let input = teleport::read_input();
     let lost_hand = matches!(state.preview, Some(Preview { kind: Kind::Point { side }, .. }) if teleport_pointer(side).is_none());
     if !next.can_aim() || state.skip.dialogue || state.workspot == Some(true) || input.stick.is_none() || !tracking_live() || lost_hand {
-        state.confirmed_by_touch = false;
         state.aim = Default::default();
         state.rejected = None;
         state.gesture = Gesture::default();
@@ -511,7 +483,6 @@ pub(super) fn tick() {
     let covered = blink().covered(now);
     match state.gesture.advance(now, input, covered) {
         Action::Hide => {
-            state.confirmed_by_touch = false;
             state.aim = Default::default();
             state.rejected = None;
             if state.preview.is_some() {
@@ -533,7 +504,6 @@ pub(super) fn tick() {
         }
         Action::Keep => {}
         Action::CloseEyes => {
-            state.confirmed_by_touch = false;
             state.aim = Default::default();
             state.rejected = None;
             set_teleport_marker(None);

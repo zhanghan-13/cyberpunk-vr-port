@@ -30,6 +30,10 @@ def check_wiring():
     for key in ("xr_teleport_hand_aim", "xr_teleport_range_m", "xr_head_offset_z", "xr_comfort_workspot_snap", "xr_comfort_center_hud"):
         if key not in parser or key + "=" not in writer:
             raise ValueError(f"Missing setting: {key}")
+    teleport = (CRATES / "cvr-ffi/src/mechanics/teleport.rs").read_text(encoding="utf-8")
+    for name in ("scanner_hud::say", "haptics::pulse", "VRHapticEvent", "SetVRHapticPulse"):
+        if name in teleport:
+            raise ValueError(f"Unexpected pop-up or vibration while aiming: {name}")
     skip = (CRATES / "cvr-ffi/src/mechanics/comfort_skip.rs").read_text(encoding="utf-8")
     for name in ('blink().close', '"ChoiceApply"', '"Exit"', '"Teleport"'):
         if name in skip:
