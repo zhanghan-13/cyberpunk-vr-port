@@ -91,7 +91,6 @@ pub struct StickClicks {
     ready: bool,
     pending: Option<(u64, u64)>,
     together_since: Option<u64>,
-    skip_allowed: bool,
     pair: bool,
     right: bool,
     tapped_at: Option<u64>,
@@ -102,13 +101,12 @@ pub struct StickClicks {
 pub struct Clicks {
     pub pair: bool,
     pub right: bool,
-    pub request: Option<u64>,
     pub settings: bool,
     pub crouch: bool,
 }
 
 impl StickClicks {
-    /// Physical buttons, before the overlay, D-pad and grip chords. A request
+    /// Physical buttons, before the overlay, D-pad and grip chords. A hold
     /// belongs to the segment in which the first stick went down. A single
     /// R3 tap is decided on release, so L3 joining it can never also crouch.
     pub fn sample(
@@ -117,7 +115,6 @@ impl StickClicks {
         down: [bool; 2],
         live: bool,
         scene: Option<u64>,
-        allow_skip: bool,
         can_crouch: bool,
     ) -> Clicks {
         let [left, right] = down;
@@ -132,7 +129,6 @@ impl StickClicks {
         if self.ready && (left || right) {
             self.ready = false;
             self.pending = scene.map(|id| (id, now));
-            self.skip_allowed = allow_skip;
             if right && !left && can_crouch {
                 self.right = true;
                 self.tapped_at = Some(now);
@@ -141,9 +137,8 @@ impl StickClicks {
         if !can_crouch || left {
             self.tapped_at = None;
         }
-        // The same gesture cannot skip and open settings. Wait for the
-        // first release before sending a short press to the game thread.
-        self.skip_allowed &= allow_skip;
+        // Both clicks are only for the menu. Leave L3 + stick direction
+        // alone, and never dispatch an action on a short pair release.
         self.pending = self.pending.filter(|&(id, start)| {
             scene == Some(id) && (self.pair || now.saturating_sub(start) <= 300)
         });
@@ -153,19 +148,20 @@ impl StickClicks {
         }
         let mut out = Clicks::default();
         if let Some(start) = self.together_since {
-            if self.pending.is_none() {
+            if self.pending.is_none() || !left || !right {
                 self.together_since = None;
+                self.pending = None;
             } else if now.saturating_sub(start) >= 500 {
                 self.together_since = None;
                 self.pending = None;
                 out.settings = true;
-            } else if !left || !right {
-                self.together_since = None;
-                out.request = self.pending.take().filter(|_| self.skip_allowed).map(|(id, _)| id);
             }
         }
         if !left && !right {
-            out.crouch = can_crouch && self.tapped_at.is_some_and(|at| now.saturating_sub(at) <= 400);
+            out.crouch = can_crouch
+                && self
+                    .tapped_at
+                    .is_some_and(|at| now.saturating_sub(at) <= 400);
             self.ready = live;
             self.pair = false;
             self.right = false;
@@ -206,7 +202,7 @@ pub struct State {
     held_stick: bool,
     direction: u16,
     confirm_until: u64,
-    forwarding: bool,
+    forwarding: u16,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -223,7 +219,10 @@ impl State {
         let mask = match context {
             Context::Idle => 0,
             Context::Choices(_) => A | X | B,
-            Context::Skip => B,
+            // Pass the original D-pad left chord through dialogue.pad, after
+            // the vehicle radio remap. Hold it back until release if the
+            // prompt goes away, just like B when it could become Exit.
+            Context::Skip => B | LEFT,
         };
         // Changing hubs, entering the menu or losing permission cancels every synthetic
         // press. Inputs already held on entry are never interpreted as new choices.
@@ -236,7 +235,7 @@ impl State {
             self.context = context;
             self.direction = 0;
             self.confirm_until = 0;
-            self.forwarding = false;
+            self.forwarding = 0;
             self.was_down = buttons;
         }
         self.swallowed = (self.swallowed | mask) & buttons;
@@ -267,12 +266,9 @@ impl State {
                 self.direction
             };
         } else if context == Context::Skip {
-            if buttons & B == 0 {
-                self.forwarding = false;
-            } else if self.was_down & B == 0 {
-                self.forwarding = true;
-            }
-            if self.forwarding {
+            self.forwarding &= buttons;
+            self.forwarding |= buttons & !self.was_down & (B | LEFT);
+            if self.forwarding != 0 {
                 out.pad = LEFT;
             }
         }
@@ -295,28 +291,26 @@ mod tests {
     }
 
     #[test]
-    fn one_long_held_stick_is_not_a_skip_chord() {
+    fn adding_a_second_stick_to_an_old_dpad_press_cannot_open_settings() {
         for first in [[true, false], [false, true]] {
-            for (delay, expected) in [(300, Some(11)), (301, None)] {
-                let mut s = StickClicks::default();
-                let mut press = |t, buttons| s.sample(t, buttons, true, Some(11), true, true);
-                press(0, [false; 2]);
-                press(10, first);
-                press(160, first);
-                let both = press(10 + delay, [true; 2]);
-                assert!(both.request.is_none());
-                assert!(both.pair);
-                let release = press(325, [false; 2]);
-                assert_eq!(release.request, expected);
-                assert!(!release.crouch);
+            let mut s = StickClicks::default();
+            let mut press = |t, buttons| s.sample(t, buttons, true, Some(11), true);
+            press(0, [false; 2]);
+            press(10, first);
+            press(160, first);
+            press(310, first);
+            for t in [311, 460, 610, 760, 911] {
+                let both = press(t, [true; 2]);
+                assert!(both.pair && !both.settings && !both.crouch);
             }
+            assert_eq!(press(930, [false; 2]), Clicks::default());
         }
     }
 
     #[test]
     fn crouch_is_one_release_tap_only_in_uninterrupted_free_movement() {
         let mut s = StickClicks::default();
-        let mut step = |now, right, free| s.sample(now, [false, right], true, None, false, free);
+        let mut step = |now, right, free| s.sample(now, [false, right], true, None, free);
         assert!(!step(0, true, true).right); // held on entry
         assert!(!step(10, false, true).crouch);
         assert!(step(20, true, true).right);
@@ -336,90 +330,94 @@ mod tests {
     }
 
     #[test]
-    fn playable_quest_tier_allows_a_solo_crouch_but_a_pair_only_skips() {
+    fn a_dpad_modifier_alone_never_claims_the_pair() {
         let mut s = StickClicks::default();
-        let mut step = |t, buttons| s.sample(t, buttons, true, Some(11), true, true);
-        step(0, [false; 2]);
-        assert!(step(10, [false, true]).right);
-        assert!(step(75, [false; 2]).crouch);
-        step(150, [false, true]);
-        assert!(step(165, [true; 2]).request.is_none());
-        let release = step(200, [false; 2]);
-        assert_eq!(release.request, Some(11));
-        assert!(!release.crouch);
+        for t in [0, 10, 140, 280, 420, 560, 700] {
+            let clicks = s.sample(t, [t != 0, false], true, Some(5), true);
+            assert_eq!(clicks, Clicks::default());
+        }
+        assert_eq!(
+            s.sample(710, [false; 2], true, Some(5), true),
+            Clicks::default()
+        );
     }
 
     #[test]
     fn both_sticks_still_open_the_normal_menu_without_crouching() {
         let mut s = StickClicks::default();
-        s.sample(0, [false; 2], true, None, false, true);
-        s.sample(10, [false, true], true, None, false, true);
-        let both = s.sample(30, [true; 2], true, None, false, true);
-        assert!(!both.pair && both.request.is_none());
-        assert!(
-            !s.sample(40, [false, true], false, None, false, false)
-                .crouch
-        );
-        assert!(!s.sample(50, [false; 2], true, None, false, true).crouch);
+        s.sample(0, [false; 2], true, None, true);
+        s.sample(10, [false, true], true, None, true);
+        let both = s.sample(30, [true; 2], true, None, true);
+        assert!(!both.pair && !both.settings);
+        assert!(!s.sample(40, [false, true], false, None, false).crouch);
+        assert!(!s.sample(50, [false; 2], true, None, true).crouch);
     }
 
     #[test]
-    fn pair_requests_once_in_a_permitted_segment_and_owns_both_releases() {
+    fn short_pair_is_inert_in_either_order_and_cannot_crouch() {
         for first in [[true, false], [false, true], [true, true]] {
-            let mut s = StickClicks::default();
-            s.sample(0, [false; 2], true, Some(9), true, false);
-            let a = s.sample(10, first, true, Some(9), true, false);
-            let b = s.sample(40, [true; 2], true, Some(9), true, false);
-            assert!(a.request.is_none() && b.request.is_none());
-            let first_release = s.sample(55, [false, true], true, Some(9), true, false);
-            assert_eq!(first_release.request, Some(9));
-            assert!(b.pair);
-            for buttons in [[true, true], [false, true], [true, true], [true, false]] {
-                let out = s.sample(60, buttons, true, Some(10), true, false);
-                assert!(out.pair && out.request.is_none() && !out.crouch);
+            for release in [[false, true], [true, false], [false, false]] {
+                let mut s = StickClicks::default();
+                let mut step = |t, down| s.sample(t, down, true, Some(9), true);
+                step(0, [false; 2]);
+                step(10, first);
+                for t in [40, 150, 300, 450] {
+                    let out = step(t, [true; 2]);
+                    assert!(out.pair && !out.settings && !out.crouch);
+                }
+                let out = step(539, release);
+                assert!(!out.settings && !out.crouch);
+                assert_eq!(step(560, [false; 2]), Clicks::default());
             }
-            assert_eq!(
-                s.sample(70, [false; 2], true, None, false, true),
-                Clicks::default()
-            );
         }
     }
 
     #[test]
-    fn a_pair_cannot_outlive_a_choice_or_tracking_change() {
-        for (first, live, permitted) in [(1, true, false), (2, true, true), (1, false, true)] {
-            let mut s = StickClicks::default();
-            s.sample(0, [false; 2], true, Some(first), true, false);
-            s.sample(10, [true, false], live, Some(first), permitted, false);
-            let out = s.sample(45, [true; 2], true, Some(1), true, false);
-            assert!(out.pair && out.request.is_none());
-            assert!(s.sample(80, [false; 2], true, Some(1), true, false).request.is_none());
-        }
+    fn dpad_left_skips_a_line_without_leaking_to_radio_or_blocking_right() {
+        const RIGHT: u16 = 8;
+        let mut s = State::default();
+        let mut step = |cx, buttons| {
+            let out = s.sample(cx, buttons, [0.; 2], 0);
+            (buttons & !out.mask, out.pad)
+        };
+        assert_eq!(step(Skip, LEFT), (0, 0)); // held on entry
+        assert_eq!(step(Skip, 0), (0, 0));
+        assert_eq!(step(Skip, LEFT), (0, LEFT));
+        assert_eq!(step(Skip, LEFT), (0, LEFT));
+        assert_eq!(step(Choices(1), LEFT), (0, 0));
+        assert_eq!(step(Idle, LEFT), (0, 0));
+        assert_eq!(step(Idle, 0), (0, 0));
+        assert_eq!(step(Idle, LEFT), (LEFT, 0)); // normal radio
+        assert_eq!(step(Skip, RIGHT), (RIGHT, 0));
     }
 
     #[test]
     fn hold_in_a_scene_opens_settings_once_without_skipping_or_crouching() {
-        for can_skip in [true, false] {
-            let mut s = StickClicks::default();
-            let mut step = |t, down| s.sample(t, [down; 2], true, Some(4), can_skip, true);
-            step(0, false);
-            for t in [10, 110, 210, 310, 410, 509, 510, 610] {
-                let out = step(t, true);
-                assert_eq!(out.settings, t == 510);
-                assert!(out.pair && out.request.is_none() && !out.crouch);
-            }
-            assert_eq!(step(640, false), Clicks::default());
+        let mut s = StickClicks::default();
+        let mut step = |t, down| s.sample(t, [down; 2], true, Some(4), true);
+        step(0, false);
+        for t in [10, 110, 210, 310, 410, 509, 510, 610] {
+            let out = step(t, true);
+            assert_eq!(out.settings, t == 510);
+            assert!(out.pair && !out.crouch);
         }
+        assert_eq!(step(640, false), Clicks::default());
     }
 
     #[test]
-    fn release_during_a_scene_change_or_lost_focus_does_nothing() {
-        for (live, token, can_skip) in [(false, 1, true), (true, 2, true), (true, 1, false)] {
+    fn a_scene_change_or_lost_focus_cancels_settings_until_release() {
+        for (live, token) in [(false, 1), (true, 2)] {
             let mut s = StickClicks::default();
-            s.sample(0, [false; 2], true, Some(1), true, false);
-            s.sample(10, [true; 2], true, Some(1), true, false);
-            let out = s.sample(140, [false; 2], live, Some(token), can_skip, false);
-            assert_eq!(out, Clicks::default());
+            s.sample(0, [false; 2], true, Some(1), false);
+            s.sample(10, [true; 2], true, Some(1), false);
+            s.sample(140, [true; 2], live, Some(token), false);
+            for t in [250, 350, 450, 550] {
+                assert!(!s.sample(t, [true; 2], true, Some(1), false).settings);
+            }
+            assert_eq!(
+                s.sample(560, [false; 2], true, Some(1), false),
+                Clicks::default()
+            );
         }
     }
 

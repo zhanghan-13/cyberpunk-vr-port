@@ -10,7 +10,7 @@ use crate::script_call::Value;
 use cvr_body::comfort::{Motion, Route};
 use cvr_body::comfort_skip::{self as input, Segment};
 use cvr_render::cpp_services as live;
-use cvr_settings::live_controls::{MOTION_WARNINGS, SKIP_HOLD};
+use cvr_settings::live_controls::MOTION_WARNINGS;
 use red4ext_abi::handle::Handle;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -48,8 +48,8 @@ fn warning() {
 fn ride_hint(offer: comfort_ride::Offer) {
     if offer.direct() {
         say(
-            "可跳过行驶。同时短按双杆请求跳过，长按半秒打开设置。",
-            "Skip Ride available. Tap both sticks to request it or hold for 0.5 s for settings.",
+            "可跳过行驶。长按双杆半秒打开设置，点「请求跳过乘车」。",
+            "Skip Ride available. Hold both sticks for 0.5 s for settings and select Request ride skip.",
         );
     } else {
         say(
@@ -240,8 +240,8 @@ impl State {
                 );
             } else {
                 say(
-                    "同时短按双杆请求跳过乘车，长按半秒打开设置。",
-                    "Tap both sticks to request a ride skip. Hold for 0.5 s for settings.",
+                    "乘车可能会晕。长按双杆半秒，在设置中查看能否跳过。",
+                    "Motion may cause discomfort. Hold both sticks for 0.5 s to check ride skip availability.",
                 );
             }
         } else if segment == Segment::Driver {
@@ -250,17 +250,10 @@ impl State {
                 "Driving may cause discomfort. Park and exit to use fast travel near your map pin.",
             );
         } else if self.native_skip || can_forward(player, segment, tier) {
-            if SKIP_HOLD.load(Relaxed) {
-                say(
-                    "这段可能会晕。按 B 或短按双杆请求跳过，长按双杆半秒打开设置。",
-                    "Motion may cause discomfort. Tap B or both sticks to skip. Hold both sticks for settings.",
-                );
-            } else {
-                say(
-                    "这段可能会晕。按 B 或在移动与舒适度中请求跳过。",
-                    "Motion may cause discomfort. Press B or request a skip under Movement & Comfort.",
-                );
-            }
+            say(
+                "这段可能会晕。按住左摇杆，右杆向左拨到底可快进台词，也可按 B。",
+                "Motion may cause discomfort. Hold L3 and push the right stick fully left to skip dialogue, or press B.",
+            );
         } else {
             warning();
         }

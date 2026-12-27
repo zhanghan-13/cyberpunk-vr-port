@@ -8,7 +8,7 @@ python -B tools/comfort_tests/run.py
 
 Use `--wiring-only` for the rendering boundary and localization checks without Rust.
 Pass `--input-dir "<game>/cyberpunkvrport/config/input/merged"` to also check the
-four native dialogue actions, press events and the Alternative crouch mapping against an
+four native dialogue actions, press events, vehicle call and Alternative crouch bindings against an
 installation. These XML checks are read-only.
 The tests exercise controller calibration, arc geometry, assisted landings, release
 revalidation, camera handoffs, marker geometry, saved controls, menu key timing,
@@ -35,12 +35,15 @@ only after reviewing the station. Changing the waypoint should cancel it.
 Hold both stick buttons for half a second during a story prompt. Release both and
 verify that settings open once, with no skip or crouch. Point with the controller
 and click with its trigger, then repeat the hold to close. A short tap must not
-open the panel. Check that the landing ring changes colour without an explanatory
+open the panel or request a skip. Check that the landing ring changes colour without an explanatory
 pop-up or a controller pulse.
 
 Check a story car from both a neutral seated position and after a room-scale step. Confirm
-that each eye follows the seat, leaning still works, B never dismounts V, and a two-stick
-tap can only activate an available ride skip. With multiple replies or no offer, the
-request should explain what is available. Test a right-stick tap on foot, including with
+that each eye follows the seat, leaning still works and B never dismounts V. Hold L3
+and push the right stick fully left during a skippable line. Keep it there across the
+end of the prompt and check that the radio stays off until released. A fresh D-pad
+left press outside dialogue should operate the radio as usual. Request a ride skip
+from settings or with a Menu hold. With multiple replies or no offer, the request
+should explain what is available. Test a right-stick tap on foot, including with
 the left controller resting out of view. Check that a held grip still owns the gadget.
 Compare centred HUD corners to the original layout by toggling the comfort setting.

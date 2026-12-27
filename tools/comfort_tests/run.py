@@ -35,6 +35,11 @@ def check_wiring():
         if name in teleport:
             raise ValueError(f"Unexpected pop-up or vibration while aiming: {name}")
     skip = (CRATES / "cvr-ffi/src/mechanics/comfort_skip.rs").read_text(encoding="utf-8")
+    controller = (CRATES / "cvr-xr/src/input.rs").read_text(encoding="utf-8")
+    if "owned.request" in controller or "both sticks requested a skip" in controller:
+        raise ValueError("A stick click pair must not request a skip")
+    if any(old in text for text in (skip, panels) for old in ("Tap both sticks", "短按双杆")):
+        raise ValueError("Obsolete two-stick skip hint")
     for name in ('blink().close', '"ChoiceApply"', '"Exit"', '"Teleport"'):
         if name in skip:
             raise ValueError(f"Unexpected skip side effect: {name}")
@@ -60,6 +65,9 @@ def check_input(path):
             raise ValueError(f"{action} does not accept a button press")
     if bindings.find(".//mapping[@name='ToggleCrouch_Button_Alternative']/button[@id='IK_Pad_RightThumb']") is None:
         raise ValueError("Expected RightThumb for the Alternative controller scheme")
+    if bindings.find(".//mapping[@name='CallVehicle_Button']/button[@id='IK_Pad_DigitRight']") is None:
+        raise ValueError("Expected D-pad right for CallVehicle")
+    print("Checked D-pad right vehicle binding", flush=True)
     print("Checked Alternative controller crouch binding", flush=True)
     print("Verified four dialogue and fast-forward actions against the installed input files", flush=True)
 

@@ -667,7 +667,6 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
         let scene = segment == Segment::Scene && (context != Context::Idle
             || cvr_body::comfort::route() == cvr_body::comfort::Route::Scripted);
         let story = live && click_active[0] && (scene || segment == Segment::Passenger) && !cvr_cpp_is_driving();
-        let request = segment == Segment::Passenger || !matches!(context, Context::Choices(_));
         let free = live && !matches!(context, Context::Choices(_)) && dialogue::crouch_allowed(now)
             && !core::ptr::read_volatile(&raw const g_isInVehicle) && cvr_input_scanner_vision() != 1
             && grenade_owner < 0 && !chord.triangle_shift && stick_active[1]
@@ -676,7 +675,7 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             && ctrl.left_thumb_x.abs() < 0.3 && ctrl.left_thumb_y.abs() < 0.3
             && core::ptr::read_volatile(&raw const CyberpunkVR_TwoHandActive) == 0
             && core::ptr::read_volatile(&raw const CyberpunkVR_CarryLeft) == 0;
-        let owned = owners.comfort.sample(now, clicks, live, story.then_some(token), request, free);
+        let owned = owners.comfort.sample(now, clicks, live, story.then_some(token), free);
         if owned.pair {
             ui[0].stick_click = false;
             ui[1].stick_click = false;
@@ -689,10 +688,6 @@ pub unsafe extern "C" fn cvr_xr_sample_controllers(
             // The ordinary in-world menu blocks tier 3/4. Use the same
             // controller-operated settings panel that F10 would request.
             cvr_body::vr_overlay::cvr_vrui_toggle();
-        }
-        if let Some(id) = owned.request {
-            comfort_skip::request(id);
-            log!("[comfort] both sticks requested a skip in {segment:?}\n");
         }
         if owned.crouch {
             dialogue::signal_crouch(now);
@@ -1021,6 +1016,17 @@ mod tests {
         assert_eq!((c.buttons, c.right_thumb_x), (0, 0.95));
         dpad_chord(&mut c, &mut chord, 0.9, false, false);
         assert_eq!((c.buttons, c.right_thumb_x), (0, 0.95));
+    }
+    #[test]
+    fn scene_skip_uses_the_original_left_direction_without_clicking_r3() {
+        let mut c = ControllerState::default();
+        let mut chord = Chord::default();
+        map_hand(&mut c, 0, &hand(0.0, 0.0, true), &mut chord);
+        map_hand(&mut c, 1, &hand(-1.0, 0.0, false), &mut chord);
+        dpad_chord(&mut c, &mut chord, 0.90, false, true);
+        assert_eq!(c.buttons, XB_DPAD_LEFT);
+        assert!(chord.dpad_used);
+        assert_eq!((c.right_thumb_x, c.right_thumb_y), (0.0, 0.0));
     }
     #[test]
     fn without_the_chord_the_buttons_are_xinputs() {

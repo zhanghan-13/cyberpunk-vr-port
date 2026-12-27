@@ -12,9 +12,10 @@
 > Hold Jump for a vault or push the turn stick up for a 1.5 m sidestep in the selected direction.
 > In water use the turn stick for depth. All gameplay stays in VR, including driving and ladders.
 > In dialogue, flick the move stick up or down, centre it and press A or X to confirm. Where the
-> game offers a dialogue skip, press B. As a passenger, tap both sticks together to request
-> Skip Ride. During a ride or story prompt, hold both clicks for 0.5 s to open settings instead.
-> Point at an option and squeeze and release the trigger. Hold both clicks again to close.
+> game offers a dialogue skip, hold the left stick click and push the right stick fully left
+> (D-pad left), or use B. During a ride or story prompt, hold both clicks for 0.5 s to open
+> settings. To request Skip Ride, hold Menu for 0.6 s or select **Request ride skip** in
+> **Controls → Movement & Comfort** with the trigger. Hold both clicks again to close.
 > Only an unambiguous native ride option can be activated by this request. No queued
 > skips, forced exits or automatic replies. Click and release the right stick to crouch on foot.
 > The HUD follows your head in a narrower area by default. Disable **Keep HUD and prompts in view**
