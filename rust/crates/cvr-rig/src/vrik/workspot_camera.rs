@@ -29,7 +29,7 @@ pub fn publish(workspot: Option<bool>) {
     CAMERA.lock().unwrap_or_else(|e| e.into_inner()).publish(now_ms(), workspot);
 }
 
-/// Read the vehicle position only during the brief boarding window. No
+/// Read the vehicle position only while getting in or out. No
 /// script or RTTI calls are made while holding the render thread's lock.
 pub fn boarding() -> bool {
     CAMERA.lock().unwrap_or_else(|e| e.into_inner()).boarding()
@@ -61,9 +61,22 @@ pub(super) fn story(
     tier_four: bool,
     base: [i32; 3],
     head: [f32; 3],
+    passenger: Option<[f32; 3]>,
+    yaw: f32,
 ) -> Option<([i32; 3], [f32; 3])> {
     if !story_camera() {
         return None;
     }
-    CAMERA.lock().unwrap_or_else(|e| e.into_inner()).story(now_ms(), (player, origin), pose, tier_four, base, head)
+    let mut camera = CAMERA.lock().unwrap_or_else(|e| e.into_inner());
+    let placement = camera.story(now_ms(), (player, origin), pose, tier_four, base, head);
+    // A scripted passenger uses a separate seat calibration. Retain its
+    // actual translation when an exit switches back to the gameplay lens.
+    if !camera.boarding() && placement.is_none() {
+        if let Some([x, y, z]) = passenger {
+            let lean = cvr_camera::anchor::rotate_anchor_yaw(cvr_camera::anchor::av(x, y, z), yaw);
+            let delta = [lean.x, lean.y, lean.z].map(|m| (m * 131072.0) as i32);
+            camera.tracked_delta(Tracking { room: head, yaw, delta });
+        }
+    }
+    placement
 }

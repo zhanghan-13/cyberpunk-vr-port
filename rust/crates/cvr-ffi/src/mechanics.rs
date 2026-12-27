@@ -124,6 +124,7 @@ mod fight_test;
 mod reload_probe;
 mod reload_reach;
 mod dev_cmd;
+mod comfort_padre;
 mod comfort_ride;
 mod comfort_skip;
 mod comfort_travel;

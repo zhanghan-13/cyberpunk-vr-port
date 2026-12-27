@@ -306,7 +306,9 @@ pub extern "C" fn cvr_swimming_reset_input() {
 pub unsafe extern "C" fn cvr_swimming_update_input(controllers: *const VrController, manual_back: bool, out: *mut SwimInput) {
     // A previous breaststroke can still own MoveY for over a second.
     let route = cvr_body::comfort::route();
-    if route.water() || matches!(route, cvr_body::comfort::Route::Settling | cvr_body::comfort::Route::Scripted) {
+    // Swimming can arrive one tick before the game thread switches away
+    // from Foot. Native fallback still works after its stick release gate.
+    if route.water() || matches!(route, cvr_body::comfort::Route::Foot | cvr_body::comfort::Route::Settling | cvr_body::comfort::Route::Scripted) {
         state().clear();
         *out = SwimInput::default();
         return;

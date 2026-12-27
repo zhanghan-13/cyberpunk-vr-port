@@ -10,7 +10,15 @@ pub mod psm_vehicle {
     pub const DRIVING: i32 = 1;
     pub const COMBAT: i32 = 2;
     pub const PASSENGER: i32 = 3;
+    pub const TRANSITION: i32 = 4;
+    pub const SCENE: i32 = 7;
     pub const DRIVER_COMBAT: i32 = 6;
+}
+
+/// Snap turn has no native yaw consumer while riding. Do not substitute
+/// continuous stick look during a passive ride or either side of the door.
+pub fn passive_vehicle_camera(state: i32) -> bool {
+    matches!(state, psm_vehicle::PASSENGER | psm_vehicle::TRANSITION | psm_vehicle::SCENE)
 }
 
 pub fn is_driving_vehicle_state(state: i32) -> bool {
@@ -161,5 +169,37 @@ impl VehicleExitHold {
             self.since = now;
         }
         now >= self.since && now - self.since >= hold_ms
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_vehicle_look_does_not_claim_driving_combat_or_turrets() {
+        for state in [0, 1, 2, 5, 6] {
+            assert!(!passive_vehicle_camera(state));
+        }
+        for state in [3, 4, 7] {
+            assert!(passive_vehicle_camera(state));
+        }
+    }
+
+    #[test]
+    fn a_held_passenger_stick_needs_release_before_the_next_foot_snap() {
+        let mut armed = 0;
+        let mut turn = |raw, state| {
+            let passive = passive_vehicle_camera(state);
+            route_controller_turn(raw, if passive { 0. } else { raw }, !passive, &mut armed, 30., 0.8, 0.5)
+        };
+        for state in [4, 3, 7, 4] {
+            let input = turn(1., state);
+            assert!(input.clear_pending);
+            assert_eq!((input.axis, input.snap_degrees), (0., 0.));
+        }
+        assert_eq!(turn(1., 0).snap_degrees, 0.);
+        assert_eq!(turn(0., 0).snap_degrees, 0.);
+        assert_eq!(turn(1., 0).snap_degrees, -30.);
     }
 }

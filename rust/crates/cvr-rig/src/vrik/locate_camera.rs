@@ -455,7 +455,7 @@ unsafe fn scene_comfort_filter(q: &mut [f32; 4], position: &[f32; 3]) {
             scene_comfort_stop();
             return;
         }
-        let settings = SceneComfortSettings { dead_deg, ..SceneComfortSettings::default() };
+        let settings = super::live_reads::scene_turn_settings(dead_deg);
         let mut s = SCENE_COMFORT.lock().unwrap_or_else(|p| p.into_inner());
         let raw = *q;
         let dt = scene_comfort_dt(&mut s);
@@ -1225,6 +1225,8 @@ unsafe fn locate(rbx: *mut f32, xmm0: f32) {
                     g_sceneTier.load(Ordering::Relaxed) == 4,
                     raw,
                     head,
+                    passenger,
+                    yaw,
                 ).or_else(|| passenger.map(|lean| (raw, lean)));
                 if let Some((base, [x, y, z])) = placement {
                     let lean = rotate_anchor_yaw(av(x, y, z), yaw);

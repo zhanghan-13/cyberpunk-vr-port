@@ -16,6 +16,8 @@ pub type Quat = [f32; 4]; // x, y, z, w
 pub struct SceneComfortSettings {
     /// xr_scene_cam_comfort_deg; 0 switches the filter off.
     pub dead_deg: f32,
+    /// Take the next scene angle at the edge of the dead zone, without a moving horizon.
+    pub snap: bool,
     pub catch_up_sec: f32,
     pub max_extra_deg: f32,
     pub cut_deg: f32,
@@ -23,7 +25,7 @@ pub struct SceneComfortSettings {
 }
 impl Default for SceneComfortSettings {
     fn default() -> Self {
-        SceneComfortSettings { dead_deg: 30.0, catch_up_sec: 0.35, max_extra_deg: 15.0, cut_deg: 35.0, cut_metres: 1.0 }
+        SceneComfortSettings { dead_deg: 30.0, snap: false, catch_up_sec: 0.35, max_extra_deg: 15.0, cut_deg: 35.0, cut_metres: 1.0 }
     }
 }
 
@@ -96,6 +98,14 @@ impl SceneCameraComfort {
             return q;
         }
         let mut lag = angle_deg(&self.held, &q);
+        // Never smooth a scripted camera pan underneath a stationary
+        // head in snap mode. Re-anchor at the current angle so a jitter
+        // at the edge cannot retrigger until another full step accumulates.
+        if s.snap && lag > s.dead_deg {
+            self.held = q;
+            self.lag_deg = 0.0;
+            return q;
+        }
         if lag > s.dead_deg {
             let excess = lag - s.dead_deg;
             let tau = max(s.catch_up_sec, 1e-3);
@@ -164,6 +174,22 @@ mod tests {
     fn yaw(deg: f32) -> Quat {
         let h = deg.to_radians() * 0.5;
         [0.0, 0.0, h.sin(), h.cos()]
+    }
+    #[test]
+    fn snap_follows_a_pan_in_steps_without_chasing_or_boundary_chatter() {
+        let mut c = SceneCameraComfort::new();
+        let s = SceneComfortSettings { snap: true, ..Default::default() };
+        let run = |c: &mut SceneCameraComfort, a| c.step(&yaw(a), None, 0.011, &s);
+        for a in [0., 5., 15., 29.] {
+            assert!(angle_deg(&run(&mut c, a), &yaw(0.)) < 0.001);
+        }
+        for a in [31., 29., 32., 46., 60.] {
+            assert!(angle_deg(&run(&mut c, a), &yaw(31.)) < 0.001);
+        }
+        assert!(angle_deg(&run(&mut c, 62.), &yaw(62.)) < 0.001);
+        assert_eq!(c.cuts(), 0);
+        assert!(angle_deg(&run(&mut c, 133.), &yaw(133.)) < 0.001);
+        assert_eq!(c.cuts(), 1);
     }
     #[test]
     fn holds_within_the_dead_zone() {

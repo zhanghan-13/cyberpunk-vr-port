@@ -12,6 +12,8 @@ const MAX_HOLD_MS: u64 = 2_400;
 // window only while we have an actual stationary vehicle to follow.
 const BOARDING_MS: u64 = 4_600;
 const QUIET_MS: u64 = 220;
+// A handoff during boarding, a rolling stop or a drive-by is not an exit.
+const PARKED_MS: u64 = 400;
 
 /// Vehicle facts from the game thread. The car's own position (not V's
 /// moving body) lets a departure cancel a hold before a camera settles.
@@ -55,6 +57,7 @@ enum Phase {
     Watching { since: u64, standing: Position },
     Holding(Hold),
     Boarding { hold: Hold, vehicle: Option<(usize, [f32; 3])> },
+    Riding { still_at: u64, reference: Position },
     Seated(Position),
 }
 
@@ -105,7 +108,22 @@ impl WorkspotCamera {
         matches!(self.phase, Phase::Boarding { .. })
     }
 
-    /// The game rotates the camera toward the dashboard while getting in.
+    // Use the engine base, not the tracked eye, to recognise a stopped
+    // vehicle. A transition from a moving car must keep live tracking.
+    fn exit_signal(&self) -> bool {
+        self.mount.map_or_else(|| self.signal.is_some_and(|(_, workspot)| workspot), |m| m.transition)
+    }
+
+    fn exit_edge(&self, now: u64) -> bool {
+        matches!(self.phase, Phase::Riding { still_at, .. } if now.saturating_sub(still_at) >= PARKED_MS)
+            && self.exit_signal()
+    }
+
+    fn exiting(&self) -> bool {
+        matches!(self.phase, Phase::Boarding { hold: Hold { leaving: true, .. }, .. })
+    }
+
+    /// The game rotates the camera toward the dashboard or the door.
     /// Cache only the game basis. The fresh headset quaternion is composed
     /// by the caller on every frame, including the frames held at the door.
     pub fn heading(&mut self, now: u64, source: (usize, u64), current: [f32; 4]) -> [f32; 4] {
@@ -116,13 +134,16 @@ impl WorkspotCamera {
             self.before_turn = None;
             return current;
         }
-        if self.boarding() || (self.mount.is_some() && self.last_mount.is_none()) {
+        // Heading runs before position. On the first frame back on foot,
+        // both camera jobs must already use the street heading.
+        let holding = self.boarding() && (!self.exiting() || self.exit_signal());
+        if holding || (self.mount.is_some() && self.last_mount.is_none()) || self.exit_edge(now) {
             if let Some((time, heading)) = self.before_turn {
                 if now.saturating_sub(time) <= BOARDING_MS + STALE_MS {
                     return heading;
                 }
             }
-        } else if self.mount.is_none() && current.iter().all(|q| q.is_finite()) {
+        } else if current.iter().all(|q| q.is_finite()) {
             self.before_turn = Some((now, current));
         } else {
             self.before_turn = None;
@@ -134,7 +155,7 @@ impl WorkspotCamera {
     /// into its vehicle offsets. Only real motion in the room moves the eye.
     pub fn tracked_delta(&mut self, current: Tracking) -> Position {
         if !self.boarding() {
-            self.at_door = (self.mount.is_none() && self.last_mount.is_none()).then_some(current);
+            self.at_door = Some(current);
             return current.delta;
         }
         let origin = self.at_door.get_or_insert(current);
@@ -235,6 +256,12 @@ impl WorkspotCamera {
     }
 
     fn advance(&mut self, now: u64, last: Position, p: Position, workspot: bool, tier_four: bool) -> Option<Position> {
+        // A parked seat has two ways out: a vehicle transition, or a
+        // direct handoff to the exit workspot after losing the mount.
+        if self.exit_edge(now) {
+            let Phase::Holding(hold) = self.phase.hold(now, last, true) else { return None };
+            self.phase = Phase::Boarding { hold, vehicle: self.mount.and_then(|m| m.vehicle) };
+        }
         if let Some(mount) = self.mount {
             if self.last_mount.replace(now).is_none() {
                 // A scene can report Transition, a real seat or Scene first.
@@ -242,9 +269,26 @@ impl WorkspotCamera {
                 let Phase::Holding(hold) = self.phase.hold(now, last, false) else { return None };
                 self.phase = Phase::Boarding { hold, vehicle: mount.vehicle };
             }
-            return self.board(now, p, mount);
+            if self.boarding() {
+                return self.board(now, p, mount);
+            }
+            if mount.transition {
+                self.phase = Phase::Idle;
+            } else if !matches!(self.phase, Phase::Riding { reference, .. } if !beyond(reference, p, 0.055)) {
+                self.phase = Phase::Riding { still_at: now, reference: p };
+            }
+            return None;
         }
         if let Some(at) = self.last_mount {
+            if self.exiting() {
+                // The engine can drop its vehicle handle before V is on
+                // the pavement. Never keep the camera once walking resumes.
+                if workspot {
+                    return self.board(now, p, Mount { transition: true, vehicle: None });
+                }
+                self.phase = Phase::Idle;
+                return None;
+            }
             // The mount and PSM flags may briefly disagree during a handoff.
             // Exiting a car must never arm another ride at the same door.
             if now.saturating_sub(at) <= 120 && self.boarding() {
@@ -329,8 +373,9 @@ impl WorkspotCamera {
         // handoff allow the native camera to settle before one cut to it.
         let settled = !mount.transition && age >= 400 && now.saturating_sub(h.quiet_at) >= QUIET_MS
             && (beyond(h.anchor, p, 0.045) || age >= 1_100);
-        let limit = if mount.vehicle.is_some() { BOARDING_MS } else { MAX_HOLD_MS };
-        if departed || settled || age >= limit || beyond(h.anchor, p, 3.0) {
+        let limit = if mount.vehicle.is_some() && !h.leaving { BOARDING_MS } else { MAX_HOLD_MS };
+        let cancelled_exit = h.leaving && !mount.transition;
+        if cancelled_exit || departed || settled || age >= limit || beyond(h.anchor, p, 3.0) {
             self.phase = Phase::Idle;
             return None;
         }
@@ -355,6 +400,89 @@ mod tests {
     fn car(s: &mut WorkspotCamera, now: u64, transition: bool, x: f32) {
         let vehicle = Some((42, [x, 0., 0.]));
         s.publish_context(now, Some(false), Some(Mount { transition, vehicle }));
+    }
+
+    fn stopped_car() -> WorkspotCamera {
+        let mut s = WorkspotCamera::default();
+        for t in (1..=601).step_by(100) {
+            car(&mut s, t, false, 0.);
+            assert_eq!(s.sample(t, PLAYER, t, false, Some(SEAT)), None);
+        }
+        s
+    }
+
+    #[test]
+    fn parked_exit_fixes_the_seat_and_basis_through_the_workspot_until_walking() {
+        for main_first in [true, false] {
+            let mut s = stopped_car();
+            let seat = [0., 0., 1., 0.];
+            let street = [0., 0., 0., 1.];
+            let base = Tracking { room: [0., 0., 0.], yaw: 0., delta: [20, 30, 40] };
+            assert_eq!(s.heading(602, PLAYER, seat), seat);
+            assert_eq!(s.tracked_delta(base), base.delta);
+            for t in [620, 700, 850, 950, 1110, 1200] {
+                if t < 900 {
+                    car(&mut s, t, true, 0.);
+                } else {
+                    s.publish(t, Some(true));
+                }
+                assert_eq!(s.heading(t, PLAYER, street), seat);
+                let a = s.sample(t, PLAYER, t, false, main_first.then_some(STAND));
+                let b = s.sample(t, PLAYER, t, false, (!main_first).then_some(STAND));
+                assert_eq!((a, b), (Some(SEAT), Some(SEAT)));
+                let lean = Tracking { room: [0., 0., 0.125], yaw: 1.5, delta: [9000; 3] };
+                assert_eq!(s.tracked_delta(lean), [20, 30, 16424]);
+            }
+            s.publish(1300, Some(false));
+            assert_eq!(s.heading(1300, PLAYER, street), street);
+            assert_eq!(s.sample(1300, PLAYER, 1300, false, Some(STAND)), None);
+            assert!(!s.boarding());
+            assert_eq!(tick(&mut s, 1400, STAND, false, false), None);
+        }
+    }
+
+    #[test]
+    fn scripted_exit_can_start_after_detachment_but_cannot_outlive_the_workspot() {
+        let mut s = stopped_car();
+        s.publish(620, Some(true));
+        assert_eq!(s.story(620, PLAYER, 620, true, STAND, [0.; 3]), Some((SEAT, [0.; 3])));
+        s.publish(680, Some(true));
+        assert_eq!(s.story(680, PLAYER, 680, true, STAND, [0.125, 0., 0.]), Some((SEAT, [0.125, 0., 0.])));
+        assert_eq!(tick(&mut s, 700, STAND, false, true), None);
+        let mut s = stopped_car();
+        assert_eq!(tick(&mut s, 620, STAND, false, false), None);
+    }
+
+    #[test]
+    fn moving_or_interrupted_exits_release_the_camera_and_never_rearm_mid_transition() {
+        let mut s = stopped_car();
+        let rolling = [SEAT[0] + 40000, SEAT[1], SEAT[2]];
+        car(&mut s, 610, false, 0.3);
+        assert_eq!(s.sample(610, PLAYER, 610, false, Some(rolling)), None);
+        car(&mut s, 620, true, 0.4);
+        assert_eq!(s.sample(620, PLAYER, 620, false, Some(STAND)), None);
+        for case in 0..5 {
+            let mut s = stopped_car();
+            car(&mut s, 610, true, 0.);
+            assert_eq!(s.sample(610, PLAYER, 610, true, Some(SEAT)), Some(SEAT));
+            let mut player = PLAYER;
+            let mut p = STAND;
+            car(&mut s, 710, true, 0.);
+            match case {
+                0 => car(&mut s, 710, true, 0.1),
+                1 => car(&mut s, 710, false, 0.),
+                2 => p[0] += 700_000,
+                3 => player.1 += 1,
+                _ => s.publish(710, None),
+            }
+            assert_eq!(s.sample(710, player, 710, false, Some(p)), None);
+            assert!(!s.boarding());
+        }
+        let mut s = stopped_car();
+        for t in (610..=3410).step_by(100) {
+            car(&mut s, t, true, 0.);
+            assert_eq!(s.sample(t, PLAYER, t, false, Some(SEAT)), (t < 3010).then_some(SEAT));
+        }
     }
 
     #[test]

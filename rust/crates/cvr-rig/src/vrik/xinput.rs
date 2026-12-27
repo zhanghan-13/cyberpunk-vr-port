@@ -11,7 +11,7 @@ use super::gestures::cvr_gestures_publish_input;
 use super::weapon_arm::cvr_anim_is_head_aim_weapon_active;
 use super::wheel_grab::{cvr_anim_wheel_gamepad_steer, cvr_anim_wheel_steer_input};
 use core::ffi::c_void;
-use cvr_body::policy::{native_owns_turn, route_controller_turn, vehicle_button_policy, VehicleExitHold};
+use cvr_body::policy::{native_owns_turn, passive_vehicle_camera, route_controller_turn, vehicle_button_policy, VehicleExitHold};
 use cvr_input::dual_wield::DualWieldRapidFire;
 use cvr_input::handedness::{mirrored_buttons, trades_buttons, trades_sticks};
 use cvr_input::psvr2::SenseSystemButton;
@@ -497,6 +497,7 @@ pub extern "C" fn cvr_input_weapon_trigger_enabled() -> bool {
 struct Merge {
     dialogue: cvr_input::dialogue::State,
     ladder_assist: cvr_body::comfort::LadderAssist,
+    handoff: cvr_body::comfort::StickHandoff,
     teleport_combo: cvr_body::teleport::Combo,
     teleport_jump_held: bool,
     snap_armed_dir: i32,
@@ -649,6 +650,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let mut vr = VrController::default();
     if lc.xinput_hook == 0 || !super::xr_calls::controller_state(&mut vr) {
         m.dialogue = Default::default();
+        m.handoff = Default::default();
         m.teleport_combo = Default::default();
         m.ladder_assist = Default::default();
         cvr_body::teleport::publish(None);
@@ -798,6 +800,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         st.pad.buttons &= !0x4000;
     }
     if cvr_cpp_vrui_captures_input() {
+        m.handoff = Default::default();
         m.teleport_combo = Default::default();
         m.ladder_assist = Default::default();
         cvr_body::teleport::publish(None);
@@ -880,9 +883,33 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         st.pad.right_trigger = 0;
         st.pad.buttons &= 0x00FF;
     };
+    let route = cvr_body::comfort::route();
+    let comfort = lc.movement_speed_mode == cvr_body::teleport::MODE;
+    let comfort_input = comfort && gameplay_screen && !in_braindance && !menu_capture && !map_sticks
+        && !ui_popup_open && !device_screen && !scanner_active && !cvr_cpp_device_cam_active();
+    // Use both sources before the speed tiers can amplify residual stick travel.
+    let travel = |axis: f32, pad: i16| axis.abs().max((pad as f32 / 32767.).abs());
+    let wait_for_release = m.handoff.blocked(
+        comfort_input && route == cvr_body::comfort::Route::Handoff && !dialogue.stick
+            && !g_isInVehicle && !cvr_cpp_ladder_active(),
+        [travel(vr.left_thumb_x, st.pad.thumb_lx), travel(vr.left_thumb_y, st.pad.thumb_ly)],
+        travel(vr.right_thumb_y, st.pad.thumb_ry),
+    );
     let mut swim = SwimInput::default();
-    // Through the service (rust/crates/cvr-render/src/cpp_services.rs in the plugin): vrik_tests' bench records it.
-    cvr_cpp_swimming_update_input(&vr, vr.left_thumb_y < -0.2 || st.pad.thumb_ly < -6553, &mut swim);
+    if wait_for_release {
+        vr.left_thumb_x = 0.;
+        vr.left_thumb_y = 0.;
+        vr.right_thumb_y = 0.;
+        st.pad.thumb_lx = 0;
+        st.pad.thumb_ly = 0;
+        st.pad.thumb_ry = 0;
+        m.click_sprint = false;
+        m.detent_ms = 0.;
+        cvr_cpp_swimming_reset_input();
+    } else {
+        // Through the service (cvr-render/src/cpp_services.rs): vrik_tests' bench records it.
+        cvr_cpp_swimming_update_input(&vr, vr.left_thumb_y < -0.2 || st.pad.thumb_ly < -6553, &mut swim);
+    }
     let in_water = cvr_cpp_swimming_active();
     cvr_cpp_ladder_update_input(&physical);
     let on_ladder = cvr_cpp_ladder_active() && lc.ladder_grip_climb != 0;
@@ -924,8 +951,6 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     // MENU-ONLY: the grips stand in for the shoulders, a squeeze that starts inside the menu.
     // Take only the movement stick, after the handedness swap and before the
     // fixed-speed tiers. In a vehicle (including car combat) it is also a pedal.
-    let route = cvr_body::comfort::route();
-    let comfort = lc.movement_speed_mode == cvr_body::teleport::MODE;
     let settling = route == cvr_body::comfort::Route::Settling;
     let tier = cvr_cpp_pose_scene_tier();
     let player_stick = comfort && gameplay_screen && !in_braindance
@@ -944,7 +969,14 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
         && cvr_input::dialogue::crouch_tap(cvr_body::teleport::now_ms());
     // A narrative camera can take the vanilla UI early return below. Keep
     // dialogue and skip buttons, but never pass a held aim through as walking.
-    let hold_look = scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0;
+    let hold_vehicle_look = comfort_input && lc.snap_turn != 0 && passive_vehicle_camera(vehicle_state);
+    let hold_look = hold_vehicle_look || (scripted && !menu_capture && !ui_popup_open && !device_screen && lc.snap_turn != 0);
+    // Look Y is normally disabled on foot, but the vanilla scene path below
+    // also passes pitch. Do this after D-pad, menu and scanner ownership.
+    if hold_vehicle_look {
+        vr.right_thumb_y = 0.;
+        st.pad.thumb_ry = 0;
+    }
     if scripted && !menu_capture && !ui_popup_open && !device_screen {
         vr.left_thumb_x = 0.;
         vr.left_thumb_y = 0.;
@@ -1836,13 +1868,14 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     let in_cutscene_or_workspot = scripted || g_VRLocomotionState == 9 || g_bdActive.load(Ordering::Relaxed) != 0
         || route.blocks_snap(g_sceneTier.load(Ordering::Relaxed));
     let snap_enabled = lc.snap_turn != 0
+        && !hold_look
         && !device_cam
         && !in_cutscene_or_workspot
         && !cvr_cpp_scene_stick_yaw_armed()
         && !native_owns_turn(g_isInVehicle, cvr_cpp_pose_vehicle_state(), cvr_cpp_ladder_active());
     let turn = route_controller_turn(
         snap_stick_x,
-        rx,
+        if hold_look { 0. } else { rx },
         snap_enabled,
         &mut m.snap_armed_dir,
         lc.snap_turn_angle_deg,
@@ -1854,7 +1887,7 @@ pub unsafe extern "C" fn cvr_xinput_merge(user: u32, state: *mut XState, real_re
     } else if turn.snap_degrees != 0.0 {
         cvr_cpp_set_pending_snap_yaw(turn.snap_degrees.to_bits() as i32);
     }
-    rx = if hold_look { 0. } else { turn.axis };
+    rx = turn.axis;
     if hold_look {
         st.pad.thumb_rx = 0;
     }

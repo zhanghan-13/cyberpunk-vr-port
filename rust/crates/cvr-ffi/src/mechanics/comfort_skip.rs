@@ -1,5 +1,6 @@
 //! Opt-in, one request at a time. No input injection, vehicle exits, quest
-//! writes, time scaling, camera masks or changes to the world's XR layer.
+//! state overrides, time scaling, camera masks or changes to the world's XR layer.
+//! An optional street kid route uses one dedicated, user-controlled flag.
 use super::{
     belt::{h, m},
     boards, comfort_ride, comfort_travel, game_system,
@@ -17,6 +18,7 @@ use std::sync::atomic::Ordering::Relaxed;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) dialogue: bool,
+    padre: super::comfort_padre::Control,
     next_choice_hint: u64,
     next_permission_check: u64,
     native_skip: bool,
@@ -213,6 +215,7 @@ fn category(motion: Motion, route: Route, tier: i32, driving: bool, prompt: bool
 
 impl State {
     pub(super) fn stop(&mut self) {
+        self.padre = Default::default();
         self.banner = None;
         cvr_gpu::caption::notice::clear();
         super::dialogue_input::reset();
@@ -291,7 +294,7 @@ impl State {
         }
     }
 
-    pub(super) fn update(&mut self, player: &Handle, motion: Motion, route: Route, tier: i32, now: u64) {
+    pub(super) fn update(&mut self, player: &Handle, motion: Motion, route: Route, tier: i32, now: u64, position: Option<[f32; 3]>) {
         let focused = cvr_xr::events::cvr_xr_session_shared_ref().focused.load(Relaxed);
         let ready = focused
             && live::cvr_cpp_menu_mode() == 0
@@ -387,7 +390,12 @@ impl State {
             input::publish_ride(token, status);
         }
         let vehicle = crate::player_camera_state::cvr_mounted_vehicle_identity();
-        let banner = ride_banner(segment, riding, input::ride_status(token), self.fast_forward.is_some(), SKIP_HOLD.load(Relaxed));
+        let request = input::take(token, now);
+        let at_car = live_input && !motion.vehicle && !motion.in_water
+            && !super::teleport::external_camera() && SKIP_HOLD.load(Relaxed);
+        let shortcut = self.padre.update(now, position, at_car, request, player);
+        let banner = shortcut.or_else(|| ride_banner(segment, riding, input::ride_status(token),
+            self.fast_forward.is_some(), SKIP_HOLD.load(Relaxed)));
         if self.banner != banner {
             self.banner = banner;
             cvr_host::vlog!("[comfort] ride banner: {segment:?} seated={riding} status={:?}\n", input::ride_status(token));
@@ -396,7 +404,12 @@ impl State {
                 (text, super::menu_ink::display_units(text))
             }));
         }
-        let request = input::take(token, now);
+        if shortcut.is_some() {
+            self.stop_request();
+            self.dialogue = choosing;
+            self.announced = true;
+            return;
+        }
         // A ride choice may itself be displayed as a dialogue. Give an
         // explicit passenger request a chance before the generic choice guard.
         if riding && (new_offer || request) {

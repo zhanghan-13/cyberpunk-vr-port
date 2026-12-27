@@ -12,6 +12,15 @@ use cvr_settings::lc;
 pub unsafe fn scene_cam_comfort_deg() -> f32 {
     lc!(xrSceneCamComfortDeg)
 }
+/// Keep the native filter for smooth locomotion. Both the FPP and story
+/// cameras must use the same settings before adding real headset motion.
+pub unsafe fn scene_turn_settings(dead_deg: f32) -> cvr_camera::scene_comfort::SceneComfortSettings {
+    cvr_camera::scene_comfort::SceneComfortSettings {
+        dead_deg,
+        snap: lc!(xrMovementSpeedMode) == 2 && lc!(xrSnapTurn) != 0,
+        ..Default::default()
+    }
+}
 /// The head offsets on foot and in a vehicle (six floats); on a motorcycle its own trio replaces the car's (a rider
 /// does not sit where a driver does).
 pub unsafe fn camera_offsets(out: *mut f32) {

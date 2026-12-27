@@ -28,7 +28,7 @@ use cvr_body::cmath::{atan2, cos, sin, sqrt};
 use cvr_body::native_heading::{plausible_taken, MountEdges};
 use cvr_camera::anchor::{av, compose_view_translation, AnchorRecipe};
 use cvr_camera::frames::use_native_main_heading;
-use cvr_camera::scene_comfort::{SceneCameraComfort, SceneComfortSettings};
+use cvr_camera::scene_comfort::SceneCameraComfort;
 use cvr_camera::vehicle::{Selection, VehicleStereoHeading};
 use cvr_engine::code::{find_pattern, read, read_bytes, write};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -984,7 +984,7 @@ unsafe fn patch(camera_state: *mut f32, owner: usize) {
                             // AN FPP CINEMATIC TURNS THE PLAYER'S OWN CAMERA: the comfort filter on the scene's part.
                             if Compose::fpp_comfort_wanted(scene_comfort) {
                                 let dt = c.fpp_comfort_dt();
-                                let settings = SceneComfortSettings { dead_deg: super::live_reads::scene_cam_comfort_deg(), ..SceneComfortSettings::default() };
+                                let settings = super::live_reads::scene_turn_settings(super::live_reads::scene_cam_comfort_deg());
                                 let raw_scene = yaw - native_stick_yaw;
                                 let filtered = c.fpp_comfort.step_yaw(raw_scene, dt, &settings);
                                 c.fpp_comfort_delta = filtered - raw_scene;

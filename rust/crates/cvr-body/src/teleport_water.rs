@@ -32,12 +32,16 @@ pub fn landing(
     let (ux, uy) = if range > 0.001 { (dx / range, dy / range) } else { (0., 0.) };
     let x = from[0] + ux * distance;
     let y = from[1] + uy * distance;
-    // Ascend far enough for the head to emerge, never launch V into the air.
-    // The surface itself has no upward free flight. Down still allows a dive.
+    // On PC 2.51 a surface swimmer floats back up from a 2.6 m
+    // target. Take the first dive relative to the local waterline.
+    // The same bottom, overhead and path checks apply to this step.
     let dz = if underwater {
-        (vertical * 1.5).min((depth - 0.8).max(0.))
+        (vertical * 1.5).min((depth - 0.45).max(0.))
+    } else if vertical <= -0.6 {
+        if depth > 2.85 { return None; } // stale surface state
+        depth - 3.10
     } else {
-        vertical.min(0.) * 1.5
+        0.
     };
     if distance.hypot(dz) < 0.2 {
         return None;
@@ -151,12 +155,29 @@ mod tests {
 
     #[test]
     fn dive_and_surface_in_place_without_launching_out_of_water() {
-        assert_eq!(landing(SURFACE, [0.; 2], false, -1., sea, open), Some([0., 0., -2.7]));
+        let target = landing(SURFACE, [0.; 2], false, -1., sea, open).unwrap();
+        assert!((target[2] + 3.10).abs() < 0.001);
         assert_eq!(landing(DIVE, [0.; 2], true, 1., sea, open), Some([0., 0., -2.5]));
         let p = landing([0., 0., -1.9], [0.; 2], true, 1., sea, open).unwrap();
-        assert!((p[2] + 0.8).abs() < 0.001);
+        assert!((p[2] + 0.45).abs() < 0.001);
         assert!(landing(SURFACE, [0.; 2], false, 1., sea, open).is_none());
         assert!(landing(DIVE, [0.; 2], true, 0., sea, open).is_none());
+    }
+
+    #[test]
+    fn fresh_dive_tracks_the_waterline_and_rejects_a_shallow_floor() {
+        let lake = |p: Point| Ok((p[2] < 16.).then_some(16.));
+        for root in [14.9, 15.1, 15.4] {
+            let from = [0., 0., root];
+            let to = landing(from, [0.; 2], false, -1., lake, open).unwrap();
+            assert!((to[2] - 12.9).abs() < 0.001);
+            assert!(landing(from, [0.; 2], false, -0.4, lake, open).is_none());
+            assert!(landing(from, [0.; 2], false, -1., lake, |a, b, _| {
+                Ok((a[2] < 13.35 && b[2] > 13.35).then_some(a))
+            }).is_none());
+        }
+        let outward = landing([0., 0., -0.81], [0.; 2], true, 1., sea, open).unwrap();
+        assert!((outward[2] + 0.45).abs() < 0.001);
     }
 
     #[test]

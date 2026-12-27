@@ -17,11 +17,13 @@ pub enum Route {
     Settling,
     /// The game owns the player's actions, but the headset keeps stereo projection.
     Scripted,
+    /// Moving platform or uncertain water level. Return native movement only after release.
+    Handoff,
 }
 
 impl Route {
     pub fn native_controls(self) -> bool {
-        matches!(self, Self::Native | Self::Ladder)
+        matches!(self, Self::Native | Self::Ladder | Self::Handoff)
     }
     pub fn water(self) -> bool {
         matches!(self, Self::Surface | Self::Diving)
@@ -81,7 +83,10 @@ impl Motion {
         if self.scene || self.loco == 9 {
             return Scripted;
         }
-        if self.elevator || self.traversal {
+        if self.elevator {
+            return Handoff;
+        }
+        if self.traversal {
             return Native;
         }
         if self.ladder || matches!(self.detailed, 10..=12) {
@@ -92,7 +97,8 @@ impl Motion {
             return match (self.water_known, self.water) {
                 (true, 1) => Surface,
                 (true, 2) => Diving,
-                _ => Native,
+                (_, 3) => Native, // Climbing out must finish under game control.
+                _ => Handoff,
             };
         }
         // Scripted steps can arrive before a tier change. Freeze gestures,
@@ -145,6 +151,7 @@ pub fn route() -> Route {
         5 => Route::Ladder,
         6 => Route::Settling,
         7 => Route::Scripted,
+        8 => Route::Handoff,
         _ => Route::Off,
     }
 }
@@ -155,6 +162,29 @@ pub fn set_route(next: Route) {
         crate::teleport::publish(None);
         crate::teleport::blink().cancel();
         ROUTE.store(next as u8, Release);
+    }
+}
+
+/// A held aim must not become a full-speed walk or swim when the native
+/// controller takes over. The next deliberate push can still reach a panel
+/// or a shoreline. Keep face buttons, including swim ascent, independent.
+#[derive(Default)]
+pub struct StickHandoff {
+    ready: bool,
+}
+
+impl StickHandoff {
+    pub fn blocked(&mut self, active: bool, movement: [f32; 2], depth: f32) -> bool {
+        if !active {
+            self.ready = false;
+            return false;
+        }
+        if self.ready {
+            return false;
+        }
+        self.ready = movement[0].hypot(movement[1]) < 0.18 && depth.abs() < 0.2;
+        // Consume the release sample even with a very small user deadzone.
+        true
     }
 }
 
@@ -205,7 +235,6 @@ mod tests {
         for m in [
             Motion { vehicle: true, ..foot },
             Motion { native_only: true, ..foot },
-            Motion { elevator: true, ..foot },
             Motion { traversal: true, ..foot },
         ] {
             assert_eq!(r.update(100, m), Route::Native);
@@ -284,7 +313,7 @@ mod tests {
         };
         assert_eq!(r.update(0, m), Route::Surface);
         m.water = 0;
-        assert_eq!(r.update(50, m), Route::Native);
+        assert_eq!(r.update(50, m), Route::Handoff);
         m.water = 2;
         assert_eq!(r.update(350, m), Route::Diving);
         assert_eq!(
@@ -306,8 +335,31 @@ mod tests {
             ),
             Route::Settling
         );
-        assert_eq!(Motion { water_known: false, ..m }.route(), Route::Native);
+        assert_eq!(Motion { water_known: false, ..m }.route(), Route::Handoff);
         assert_eq!(Motion { scene: true, ..m }.route(), Route::Scripted);
+    }
+
+    #[test]
+    fn elevator_and_uncertain_water_require_a_fresh_push_but_allow_native_movement() {
+        let foot = Motion { enabled: true, ..Motion::default() };
+        for motion in [Motion { elevator: true, ..foot }, Motion { in_water: true, water: 1, ..foot }] {
+            let mut router = Router::default();
+            let route = router.update(100, motion);
+            assert_eq!(route, Route::Handoff);
+            assert!(route.native_controls() && !route.can_aim());
+            let mut gate = StickHandoff::default();
+            assert!(gate.blocked(true, [0., 1.], 0.));
+            assert!(gate.blocked(true, [0., 0.], -1.));
+            assert!(gate.blocked(true, [f32::NAN, 0.], 0.));
+            assert!(gate.blocked(true, [0.01, 0.02], 0.));
+            assert!(!gate.blocked(true, [0., 1.], 0.));
+            assert!(!gate.blocked(false, [0., 1.], 0.));
+            assert!(gate.blocked(true, [0., 1.], 0.));
+            assert_eq!(router.update(379, foot), Route::Settling);
+            assert_eq!(router.update(380, foot), Route::Foot);
+        }
+        assert_eq!(Motion { water: 3, ..foot }.route(), Route::Native);
+        assert_eq!(Motion { elevator: true, vehicle: true, ..foot }.route(), Route::Native);
     }
 
     #[test]

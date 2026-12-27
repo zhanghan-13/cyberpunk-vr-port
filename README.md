@@ -16,6 +16,9 @@
 > (D-pad left), or use B. During a ride or story prompt, hold both clicks for 0.5 s to open
 > settings. To request Skip Ride, hold Menu for 0.6 s or select **Request ride skip** in
 > **Controls → Movement & Comfort** with the trigger. Hold both clicks again to close.
+> The optional [Streetkid shortcut](docs/comfort-teleport.zh-CN.md) lets you bypass the Padre ride
+> before boarding. Build the local override with `tools/comfort_tests/padre.py` using your own
+> PC 2.51 installation. Hold Menu at the door, then confirm boarding to skip to the elevator area.
 > A persistent passenger hint shows what is available. A request uses a unique Skip Ride
 > option or tries a permitted scene advance. Choices, combat, leaving the vehicle or a timeout
 > stop the advance. The mod never chooses a reply or forces an exit. Tap R3 to crouch on foot.

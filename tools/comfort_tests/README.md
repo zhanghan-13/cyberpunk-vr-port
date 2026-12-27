@@ -57,3 +57,24 @@ In an isolated test save, use the existing developer car probe with
 Check the `boarding` and `ride` fields of the `comfort` diagnostic, then unmount.
 A stationary test vehicle can verify the HUD and seat state. A real scripted
 trip is required to verify the destination of a native Skip Ride action.
+
+## Streetkid ride and lift (PC 2.51)
+
+Use a disposable local save and the optional archive built by
+`python -B tools/comfort_tests/padre.py --game GAME --output GAME/archive/pc/mod/cvr_padre_ride.archive`.
+Without `--output` the tool checks the local source, graph edges and resulting package in memory.
+Do not commit the archive, a user save or the game data.
+
+1. During `05a_get_to_the_street`, aim beyond the alley exit from the bar side.
+   Check the preview and release on the same spot. A long blink stops inside the
+   narrow quest trigger. Advance the conversation on a test save.
+2. At `07_get_inside_the_car`, check that the regular boarding choice stays visible.
+   The debug command `comfort` reports `padre.active`, `padre.armed` and `padre.installed`.
+   Hold Menu for 0.6 s, release and repeat. With `armed=false`, confirming boarding
+   should start `08_drive_downtown` and enter the passenger seat.
+3. Reload at the door. Arm once and confirm boarding within 30 seconds.
+   Check that the mod flag clears and the game advances to `10_go_inside_elevator`
+   with no vehicle mounted. Wait for streaming to finish before capturing both eyes.
+4. Enter the lift and check `cab`, `liftMoving` and `route` at rest, in motion and
+   after stopping. Use the lower floor button. Check for the next objective and
+   a fresh teleport after arrival. Never infer success from just a submitted request.

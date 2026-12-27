@@ -158,7 +158,7 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
             || live::cvr_cpp_in_braindance()
             || live::cvr_cpp_device_cam_active()
             || super::vr_perks::finisher_action_active(),
-        elevator: physhands::in_moving_elevator(),
+        elevator: lift_moving(player),
         ladder: live::cvr_cpp_ladder_active(),
         traversal: cvr_rig::vrik::roomscale_move::blade_traversal_active() || super::vrik::body_carrying_state() != 0,
         loco,
@@ -186,7 +186,7 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     } else {
         workspot_camera::publish(workspot);
     }
-    state.skip.update(player, motion, next, tier, now);
+    state.skip.update(player, motion, next, tier, now, p);
     if next != comfort::route() {
         cvr_host::log!(
             "[comfort] route={next:?} tier={tier} scene={} vehicle={} loco={loco}/{detailed} water={water} pushed={pushed}\n",
@@ -197,11 +197,25 @@ fn route(state: &mut State, player: &Handle, now: u64) -> Route {
     next
 }
 
+// PhysHands also disables arm physics in a parked cab. A parked cab must
+// allow teleporting through an open door. Recheck at release as well as
+// in the router and fail closed during an unavailable blackboard read.
+fn lift_moving(player: &Handle) -> bool {
+    if !physhands::in_moving_elevator() { return false; }
+    let moving = || {
+        let bb = boards::psm_board(player).ok()?;
+        if bb.is_null() { return None; }
+        let field = boards::cached_field("PlayerStateMachine", "IsPlayerInsideMovingElevator").ok()?;
+        boards::get::<bool>(&bb, "GetBool", field).ok()
+    };
+    moving().unwrap_or(true)
+}
+
 fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
     if player.is_null()
         || super::game_paused().ok()?
         || nightcoop::loaded()
-        || physhands::in_moving_elevator()
+        || lift_moving(player)
         || climb_traversal::is_cct_owned()
         || super::vrik::body_carrying_state() != 0
         || !belt::m::<bool>(player, "IsAttached", &[]).ok()?
@@ -373,6 +387,10 @@ pub(super) fn status() -> String {
         "dialogue": format!("{:?}", cvr_input::dialogue::current(teleport::now_ms())),
         "settingsVisible": cvr_body::vr_overlay::cvr_vrui_visible(),
         "boarding": workspot_camera::boarding(),
+        "padre": super::comfort_padre::diagnostic(),
+        "waterLevel": at.and_then(|p| super::teleport_water::water_level(p).ok().flatten()),
+        "cab": physhands::in_moving_elevator(),
+        "liftMoving": lift_moving(&player),
         "ride": format!("{:?}", cvr_body::comfort_skip::ride_status(cvr_body::comfort_skip::current())),
         "stick": input.stick, "mode": cvr_settings::lc!(xrMovementSpeedMode),
         "gesture": format!("{:?}", input.kind),
@@ -393,6 +411,7 @@ impl State {
         now: u64,
         rays: impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>,
     ) -> Option<Point> {
+        let delta = super::comfort_padre::alley(start, delta);
         match assisted_landing_result(start, delta, rays) {
             Ok(hit) => {
                 self.rejected = None;
