@@ -212,6 +212,10 @@ fn lift_moving(player: &Handle) -> bool {
 }
 
 fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
+    checked_origin(player, kind, false)
+}
+
+fn checked_origin(player: &Handle, kind: Kind, attached: bool) -> Option<(Point, Stick)> {
     if player.is_null()
         || super::game_paused().ok()?
         || nightcoop::loaded()
@@ -244,7 +248,15 @@ fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
     {
         return None;
     }
-    if let Kind::Swim { dive, .. } = kind {
+    if attached {
+        if comfort::route() != Route::Ladder
+            || !live::cvr_cpp_ladder_active()
+            || !matches!(int("LocomotionDetailed")?, 10..=12)
+            || int("Swimming")? != 0
+        {
+            return None;
+        }
+    } else if let Kind::Swim { dive, .. } = kind {
         let wanted = if dive { Route::Diving } else { Route::Surface };
         if comfort::route() != wanted || int("Swimming")? != if dive { 2 } else { 1 } {
             return None;
@@ -265,7 +277,7 @@ fn origin(player: &Handle, kind: Kind) -> Option<(Point, Stick)> {
     Some((p, [f[0], f[1]]))
 }
 
-fn scene_rays() -> Option<impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>> {
+pub(super) fn scene_rays() -> Option<impl FnMut(Point, Point, bool) -> Result<Option<Point>, ()>> {
     let sq = game_system("GetSpatialQueriesSystem");
     if sq.is_null() {
         return None;
@@ -314,7 +326,7 @@ fn probe(from: Point, delta: Stick, kind: Kind, rays: impl FnMut(Point, Point, b
     }
 }
 
-fn commit(player: &Handle, preview: Preview, epoch: u64) -> Option<()> {
+fn commit(player: &Handle, preview: Preview, release: teleport::Input) -> Option<()> {
     let Preview { start, dest, delta, kind } = preview;
     let (from, [fx, fy]) = origin(player, kind)?;
     let delta = if matches!(kind, Kind::Swim { .. }) {
@@ -330,26 +342,32 @@ fn commit(player: &Handle, preview: Preview, epoch: u64) -> Option<()> {
         return None;
     }
     let facility = game_system("GetTeleportationFacility");
-    let latest = teleport::read_input();
-    let [x, y] = latest.stick?;
-    if latest.epoch != epoch || x.hypot(y) >= 0.15 || !tracking_live() || !blink().covered(teleport::now_ms()) {
+    if !teleport::read_input().still_released(release) || !tracking_live() || !blink().covered(teleport::now_ms()) {
         return None;
     }
-    let pos = [at[0], at[1], at[2], 1.0];
-    let rot = [0.0f32, 0.0, (-fx).atan2(fy).to_degrees()];
-    belt::m::<()>(
-        &facility,
-        "Teleport",
-        &[
-            Value::Handle(player),
-            Value::Ptr(pos.as_ptr().cast()),
-            Value::Ptr(rot.as_ptr().cast()),
-        ],
-    )
-    .ok()?;
-    physhands::note_teleport();
+    warp(&facility, player, at, [fx, fy])?;
     blink().moved(teleport::now_ms());
     cvr_host::log!("[comfort] single teleport requested {kind:?} {from:?} -> {at:?}\n");
+    Some(())
+}
+
+pub(super) fn ladder_origin(player: &Handle, attached: bool) -> Option<(Point, Stick)> {
+    if !tracking_live() || external_camera() || belt::m::<bool>(player, "IsInCombat", &[]) != Ok(false) {
+        return None;
+    }
+    checked_origin(player, Kind::Walk, attached)
+}
+
+pub(super) fn cross_ladder(player: &Handle, goal: Point, attached: bool) -> Option<()> {
+    let (_, facing) = ladder_origin(player, attached)?;
+    warp(&game_system("GetTeleportationFacility"), player, goal, facing)
+}
+
+fn warp(facility: &Handle, player: &Handle, at: Point, [fx, fy]: Stick) -> Option<()> {
+    let pos = [at[0], at[1], at[2], 1.0];
+    let rot = [0.0f32, 0.0, (-fx).atan2(fy).to_degrees()];
+    belt::m::<()>(facility, "Teleport", &[Value::Handle(player), Value::Ptr(pos.as_ptr().cast()), Value::Ptr(rot.as_ptr().cast())]).ok()?;
+    physhands::note_teleport();
     Some(())
 }
 
@@ -381,7 +399,16 @@ pub(super) fn status() -> String {
         Kind::Walk
     };
     let facing = origin(&player, eligible).map(|(_, f)| f);
+    let target = game_system("GetTargetingSystem");
+    let looked = super::lobby_rtti::obj(
+        &target,
+        "GetLookAtObject",
+        &[super::lobby_rtti::A::H(&player), super::lobby_rtti::A::B(false), super::lobby_rtti::A::B(false)],
+    );
+    let look = (!looked.is_null())
+        .then(|| (belt::class_name(&looked), position(&looked), belt::m::<[f32; 4]>(&looked, "GetWorldForward", &[]).ok()));
     let info = serde_json::json!({
+        "look": look,
         "route": format!("{:?}", comfort::route()),
         "tracking": tracking_live(),
         "dialogue": format!("{:?}", cvr_input::dialogue::current(teleport::now_ms())),
@@ -523,6 +550,7 @@ pub(super) fn tick() {
         *STATE.lock().unwrap_or_else(|p| p.into_inner()) = state;
         return;
     }
+    let input = state.gesture.for_preview(now, input);
     let covered = blink().covered(now);
     match state.gesture.advance(now, input, covered) {
         Action::Hide => {
@@ -557,7 +585,7 @@ pub(super) fn tick() {
             }
         }
         Action::Commit => {
-            if let Some(p) = state.preview.take().filter(|p| commit(&player, *p, input.epoch).is_some()) {
+            if let Some(p) = state.preview.take().filter(|p| commit(&player, *p, input).is_some()) {
                 state.accepted = state.accepted.saturating_add(1);
                 state.requested = Some(p.dest);
                 state.ignore_motion_until = now + 300;

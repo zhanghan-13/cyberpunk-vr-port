@@ -1,10 +1,10 @@
-//! Optional street kid car branch. Only the scene itself changes objectives.
-//! A hold arms one boarding action, never selects a reply or moves V.
+//! The quest owns progression, boarding, and dismounts. The VR controls only
+//! signal an audited scene branch. They never select a reply or send Exit.
 use super::{
     belt::m,
     game_system,
     lobby_rtti::{self as rt, A},
-    menu_rt::{Arg, jm},
+    menu_rt::{jm, Arg},
 };
 use red4ext_abi::handle::Handle;
 use std::sync::OnceLock;
@@ -35,23 +35,149 @@ fn active(step: &str) -> bool {
             .is_some_and(|v| v == rt::enum_value("gameJournalEntryState", "Active"))
 }
 
-fn flag() -> Option<bool> {
+fn read_int(name: &str) -> Option<i32> {
     let qs = game_system("GetQuestsSystem");
     if qs.is_null() {
         return None;
     }
-    rt::num(&qs, "GetFactStr", &[Arg::new(FLAG).a()]).map(|v| v == 1.)
+    rt::num(&qs, "GetFactStr", &[Arg::new(name).a()]).map(|v| v as i32)
 }
 
-fn set_flag(value: bool) -> bool {
+fn read(name: &str) -> Option<bool> {
+    read_int(name).map(|v| v == 1)
+}
+fn write(name: &str, value: bool) -> bool {
+    write_int(name, i32::from(value))
+}
+
+fn write_int(name: &str, value: i32) -> bool {
     let qs = game_system("GetQuestsSystem");
     if qs.is_null() {
         return false;
     }
-    rt::call(&qs, "SetFactStr", &[Arg::new(FLAG).a(), A::N(if value { 1. } else { 0. })]);
-    let ok = flag() == Some(value);
-    cvr_host::vlog!("[comfort] Padre shortcut armed={value} confirmed={ok}\n");
+    rt::call(&qs, "SetFactStr", &[Arg::new(name).a(), A::N(value.into())]);
+    let ok = read_int(name) == Some(value);
+    cvr_host::vlog!("[comfort] quest signal {name}={value} confirmed={ok}\n");
     ok
+}
+
+fn flag() -> Option<bool> {
+    read(FLAG)
+}
+fn set_flag(value: bool) -> bool {
+    write(FLAG, value)
+}
+
+// The Padre branch has a specific checkpoint. Other scenes have their
+// own skip conditions, unrelated to the many other uses of the Exit key.
+const IN_CAR: &str = "cvr_padre_in_car";
+const SKIP_NOW: &str = "cvr_padre_skip_now";
+const CHANNEL: &str = "cvr_ride_channel";
+const DRIVE: &str = "08_drive_downtown";
+const EXIT: &str = "09_get_out";
+const GATE_COUNT: i32 = 31;
+const REQUEST_BASE: i32 = 1000;
+
+fn gates_installed() -> bool {
+    static GATES: OnceLock<bool> = OnceLock::new();
+    *GATES.get_or_init(|| {
+        cvr_engine::game_build::supported()
+            && cvr_host::paths::game_root().is_some_and(|p| p.join("archive/pc/mod/cvr_ride_controls.archive").is_file())
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Branch {
+    Padre,
+    Gate(i32),
+}
+
+impl Branch {
+    fn current() -> Option<Self> {
+        if installed() && read(IN_CAR) == Some(true) && (active(DRIVE) || active(EXIT)) {
+            return Some(Self::Padre);
+        }
+        if !gates_installed() {
+            return None;
+        }
+        channel(read_int(CHANNEL)?)
+    }
+
+    fn request(self) -> (&'static str, i32) {
+        match self {
+            Self::Padre => (SKIP_NOW, 1),
+            Self::Gate(id) => (CHANNEL, REQUEST_BASE + id),
+        }
+    }
+}
+
+fn channel(value: i32) -> Option<Branch> {
+    (1..=GATE_COUNT).contains(&value).then_some(Branch::Gate(value))
+}
+
+#[derive(Default)]
+pub(super) struct Ride {
+    check_at: u64,
+    vehicle: usize,
+    offer: Option<Branch>,
+    pending: Option<(u64, usize, Branch)>,
+}
+
+impl Ride {
+    pub(super) fn update(
+        &mut self,
+        now: u64,
+        seat: Option<usize>,
+        request: bool,
+        retry: bool,
+        player: &Handle,
+    ) -> Option<(&'static str, &'static str)> {
+        let vehicle = seat.unwrap_or(0);
+        if let Some((until, owner, branch)) = self.pending {
+            if now >= until || vehicle != owner {
+                // A listener normally consumes the request immediately.
+                // Never clear a later offer from another scene.
+                let (fact, value) = branch.request();
+                if !player.is_null() && read_int(fact).is_some_and(|v| v != value || write_int(fact, 0)) {
+                    self.pending = None;
+                }
+            } else {
+                return Some(match branch {
+                    Branch::Padre => ("正在跳过车程 · 前往电梯附近", "Skipping ride · Heading to the elevator"),
+                    Branch::Gate(_) => ("已请求跳过车程", "Ride skip requested"),
+                });
+            }
+        }
+        if vehicle == 0 {
+            self.offer = None;
+            self.vehicle = 0;
+            return None;
+        }
+        let previous = self.offer;
+        let same = self.vehicle == vehicle;
+        if !same || now >= self.check_at || request {
+            self.vehicle = vehicle;
+            self.check_at = now + 125;
+            self.offer = Branch::current()
+                .filter(|_| m::<bool>(player, "IsDead", &[]) == Ok(false) && m::<bool>(player, "IsInCombat", &[]) == Ok(false));
+        }
+        let branch = self.offer?;
+        if self.pending.is_none() && same && (retry || request && previous == self.offer) {
+            let (fact, value) = branch.request();
+            let expected = match branch {
+                Branch::Padre => 0,
+                Branch::Gate(id) => id,
+            };
+            if read_int(fact) == Some(expected) && write_int(fact, value) {
+                self.pending = Some((now + 1500, vehicle, branch));
+                cvr_host::log!("[comfort] ride shortcut requested {branch:?}\n");
+            }
+        }
+        Some(match branch {
+            Branch::Padre => ("随时跳过车程 · 长按菜单键 0.6 秒", "Skip ride anytime · Hold Menu for 0.6 s"),
+            Branch::Gate(_) => ("跳过剩余车程 · 长按菜单键 0.6 秒", "Skip the rest of the ride · Hold Menu 0.6 s"),
+        })
+    }
 }
 
 pub(super) fn diagnostic() -> serde_json::Value {
@@ -65,7 +191,7 @@ pub(super) fn diagnostic() -> serde_json::Value {
         "10_go_inside_elevator",
     ];
     serde_json::json!({"active": steps.into_iter().filter(|s| active(s)).collect::<Vec<_>>(),
-        "armed":flag(), "installed":installed()})
+        "armed":flag(), "installed":installed(), "gate":read_int(CHANNEL), "inCar":read(IN_CAR), "skipNow":read(SKIP_NOW)})
 }
 
 fn near([x, y, z]: [f32; 3]) -> bool {
@@ -164,6 +290,20 @@ pub(super) fn alley(start: [f32; 3], delta: [f32; 2]) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ride_gates_never_treat_a_request_or_unknown_number_as_an_offer() {
+        for i in [0, -1, 32, 999, 1000, i32::MAX] {
+            assert_eq!(channel(i), None);
+        }
+        for i in 1..=31 {
+            let (name, request) = channel(i).unwrap().request();
+            assert_eq!(name, CHANNEL);
+            assert_eq!(request, 1000 + i);
+            assert!(channel(request).is_none());
+        }
+        assert_eq!(Branch::Padre.request(), (SKIP_NOW, 1));
+    }
+
     #[test]
     fn only_a_forward_blink_across_the_alley_is_shortened() {
         let here = [-1265., -1014.15, 12.36];

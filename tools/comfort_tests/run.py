@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -72,6 +73,13 @@ def check_input(path):
     print("Verified four dialogue and fast-forward actions against the installed input files", flush=True)
 
 
+def check_local_game(game):
+    """Generate and validate all three supported archive variants in memory."""
+    tool = Path(__file__).parent
+    for script, options in [("padre.py", []), ("ride_gates.py", []), ("ride_gates.py", ["--story"])]:
+        subprocess.run([sys.executable, "-B", str(tool / script), "--game", str(game), *options], check=True)
+
+
 def cargo(*args):
     subprocess.run(["cargo", "test", "--locked", *args, "--test-threads=1"], cwd=RUST, check=True)
 
@@ -80,8 +88,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wiring-only", action="store_true")
     parser.add_argument("--input-dir", type=Path, help="Optional folder with merged game input XML")
+    parser.add_argument("--game", type=Path, help="Also verify local PC 2.51 scene resources without writing them")
     args = parser.parse_args()
     check_wiring()
+    if args.game:
+        check_local_game(args.game)
     if args.input_dir:
         check_input(args.input_dir)
     if not args.wiring_only:

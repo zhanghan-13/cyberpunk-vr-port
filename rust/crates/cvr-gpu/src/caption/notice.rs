@@ -95,7 +95,10 @@ impl Notice {
     }
 
     pub(crate) fn typeset(&self) {
-        let size = (1200.0 / (0.56 * self.columns.max(1) as f32)).min(50.0);
+        // A single line can use more of the existing quad without moving
+        // the prompt into the objective above it or the reticle below.
+        let limit = if self.text.contains('\n') { 50.0 } else { 74.0 };
+        let size = (1200.0 / (0.56 * self.columns.max(1) as f32)).min(limit);
         let mut caption = Caption {
             text: Text {
                 lines: self.text.lines().take(2).enumerate()

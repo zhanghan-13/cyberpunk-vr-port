@@ -9,7 +9,10 @@ python -B tools/comfort_tests/run.py
 Use `--wiring-only` for the rendering boundary and localization checks without Rust.
 Pass `--input-dir "<game>/cyberpunkvrport/config/input/merged"` to also check the
 four native dialogue actions, press events, vehicle call and Alternative crouch bindings against an
-installation. These XML checks are read-only.
+installation. These XML checks are read-only. Pass `--game "<game>"` to build the
+three optional archive variants in memory, validate their source, verify each graph
+and compare the final archives against pinned digests. Run with `--wiring-only`
+to perform just these checks and the wiring tests without a Rust build.
 The tests exercise controller calibration, arc geometry, assisted landings, release
 revalidation, camera handoffs, marker geometry, saved controls, menu key timing,
 ride prompt filtering, settings and fast travel confirmation. They do not launch
@@ -43,8 +46,9 @@ that each eye follows the seat, leaning still works and B never dismounts V. Hol
 and push the right stick fully left during a skippable line. Keep it there across the
 end of the prompt and check that the radio stays off until released. A fresh D-pad
 left press outside dialogue should operate the radio as usual. Request a ride skip
-from settings or with a Menu hold. With multiple replies or no offer, the request
-should explain what is available. Test a right-stick tap on foot, including with
+from settings or with a Menu hold. For ordinary scenes, verify that a second hold cancels an outstanding request
+and that a reply stops advance. The dedicated Padre exit uses a separate signal
+and can skip a visible reply without selecting it. Test a right-stick tap on foot, including with
 the left controller resting out of view. Check that a held grip still owns the gadget.
 Compare centred HUD corners to the original layout by toggling the comfort setting.
 
@@ -78,3 +82,36 @@ Do not commit the archive, a user save or the game data.
 4. Enter the lift and check `cab`, `liftMoving` and `route` at rest, in motion and
    after stopping. Use the lower floor button. Check for the next objective and
    a fresh teleport after arrival. Never infer success from just a submitted request.
+
+
+## On-demand rides and story fast-forward
+
+1. With the Padre archive, board normally. Check the centred prompt, then hold
+   Menu while seated, while travelling, during a reply and at the roadside stop
+   in separate runs. Check that `padre.inCar` and `padre.skipNow` clear, that V
+   is on foot near the elevator and that no reply was submitted. Complete a
+   normal ride too. It must still use the original car exit and retire the listener.
+2. Build the other optional archive from the local installation with
+   `python -B tools/comfort_tests/ride_gates.py --game GAME --story --output GAME/archive/pc/mod/cvr_ride_controls.archive`.
+   Omit `--story` to keep all section locks. Both variants use the same path.
+   Each channel from 1 to 31 belongs to one specific tooltip and its immediate wait.
+   The original Exit condition remains available. Only that wait can accept the
+   matching VR request. Verify the channel returns to zero when the path ends.
+3. Compare a locked section and its unlocked counterpart with the same save,
+   hold and camera pose. Record the time to the next reply and confirm that
+   no input reaches it. Keep quest actions, combat, decisions and sockets intact.
+   A static resource check alone does not demonstrate successful gameplay.
+
+## Ladder and water
+
+- Approach the front of a measured ladder. Hold Menu once with feet on the
+  ground, then in a separate run after grabbing the first rung. Verify a stable,
+  on-foot landing at the top. Turn around and look down at the ladder to try
+  the return transfer. A back-side approach and a missing platform must not
+  offer a transfer. Verify native climbing with one stick push as a control.
+- Start in deep open water. Dive, swim horizontally, rise and surface. Repeat
+  with short flicks, longer deflections and two simultaneous sticks, reversing
+  their release order. Check the change in `accepted`, actual displacement
+  and the resulting surface or diving state. A new gesture or lost tracking
+  must invalidate a pending release. The water buffer never retries a rejected
+  destination or replays input from a previous context.

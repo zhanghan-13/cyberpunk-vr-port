@@ -76,6 +76,18 @@ pub struct Input {
     pub epoch: u64,
     pub kind: Kind,
     at: u64,
+    press: u64,
+    swim: Option<SwimStroke>,
+}
+
+/// One continuous deflection, sampled by XInput. No list or backlog:
+/// a second push, input gap or cancelled context discards the first one.
+#[derive(Clone, Copy)]
+struct SwimStroke {
+    start: u64,
+    end: Option<u64>,
+    axis: Stick,
+    kind: Kind,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -177,11 +189,9 @@ impl Combo {
                     self.held = Some((aim, kind));
                     return (aim, kind);
                 }
-                Kind::Swim {
-                    vertical,
-                    vertical_only: false,
-                    ..
-                } if route.water() && vertical != 0. && (mag < 0.25 || side < 0.4) => return (previous, kind),
+                Kind::Swim { vertical, vertical_only: false, .. } if route.water() && vertical != 0. && (mag < 0.25 || side < 0.4) => {
+                    return (previous, kind)
+                }
                 _ => {}
             }
         }
@@ -190,12 +200,7 @@ impl Combo {
     }
 }
 
-static INPUT: Mutex<Input> = Mutex::new(Input {
-    stick: None,
-    epoch: 0,
-    kind: Kind::Walk,
-    at: 0,
-});
+static INPUT: Mutex<Input> = Mutex::new(Input { stick: None, epoch: 0, kind: Kind::Walk, at: 0, press: 0, swim: None });
 
 /// None on any lost input, click, or context switch. Even a cancellation between
 /// two game frames must invalidate a held aim and any pending release.
@@ -204,15 +209,49 @@ pub fn publish(stick: Option<Stick>) {
 }
 
 pub fn publish_controls(controls: Option<(Stick, Kind)>) {
-    let mut i = INPUT.lock().unwrap_or_else(|p| p.into_inner());
-    let (stick, kind) = controls.map_or((None, Kind::Walk), |(s, k)| (Some(s), k));
-    let now = now_ms();
-    if stick.is_none() || now.saturating_sub(i.at) > 150 {
-        i.epoch = i.epoch.wrapping_add(1);
+    INPUT.lock().unwrap_or_else(|p| p.into_inner()).record(now_ms(), controls);
+}
+
+impl Input {
+    /// The last collision queries run on the game thread. Reject a fresh
+    /// push even if it also returned to centre during those queries.
+    pub fn still_released(self, prior: Self) -> bool {
+        self.epoch == prior.epoch && self.press == prior.press && self.stick.is_some_and(|[x, y]| x.hypot(y) < 0.15)
     }
-    i.stick = stick;
-    i.kind = kind;
-    i.at = now;
+
+    fn record(&mut self, now: u64, controls: Option<(Stick, Kind)>) {
+        let (stick, kind) = controls.map_or((None, Kind::Walk), |(s, k)| (Some(s), k));
+        if stick.is_none() || now.saturating_sub(self.at) > 150 {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.swim = None;
+        }
+        let mag = |[x, y]: Stick| x.hypot(y);
+        if stick.is_some_and(|s| mag(s) >= 0.15) && self.stick.is_some_and(|s| mag(s) < 0.15) {
+            self.press = self.press.wrapping_add(1);
+            self.swim = None;
+        }
+        if let (Some(axis), Kind::Swim { dive, .. }) = (stick, kind) {
+            if !mag(axis).is_finite() || !matches!(self.kind,Kind::Swim { dive: was, .. } if was == dive) {
+                self.swim = None;
+            } else if mag(axis) >= 0.25 {
+                let stroke = self.swim.get_or_insert(SwimStroke { start: now, end: None, axis, kind });
+                // Keep the last stable value through the spring return.
+                if mag(axis) + 0.09 >= mag(stroke.axis) {
+                    stroke.axis = axis;
+                    stroke.kind = kind;
+                }
+            } else if mag(axis) < 0.15 {
+                if let Some(stroke) = self.swim.as_mut() {
+                    stroke.end.get_or_insert(now);
+                }
+            }
+        } else {
+            self.swim = None;
+        }
+        self.stick = stick;
+        self.kind = kind;
+        self.at = now;
+    }
 }
 
 pub fn read_input() -> Input {
@@ -285,15 +324,53 @@ pub struct Gesture {
     phase: Phase,
     last: u64,
     epoch: u64,
+    swim_press: Option<u64>,
+    last_press: u64,
 }
 
 impl Gesture {
+    /// A short but deliberate swim may fit entirely between two game frames.
+    /// Recover only a fresh press after an observed neutral, and only once.
+    /// It must still preview, close, check live tracking, and revalidate in
+    /// the world like a normal stroke. Never synthesize a neutral release.
+    pub fn for_preview(&self, now: u64, input: Input) -> Input {
+        if let Some(SwimStroke { start, end: Some(end), axis, kind }) = input.swim {
+            if matches!(self.phase, Phase::Idle)
+                && self.epoch == input.epoch
+                && self.last_press.wrapping_add(1) == input.press
+                && start >= self.last
+                && end.saturating_sub(start) >= 80
+                && now.saturating_sub(end) <= 120
+                && input.stick.is_some_and(|[x, y]| x.hypot(y) < 0.15)
+            {
+                return Input { stick: Some(axis), kind, ..input };
+            }
+        }
+        input
+    }
+
     pub fn advance(&mut self, now: u64, input: Input, covered: bool) -> Action {
         use Phase::*;
-        if self.epoch != input.epoch || now.saturating_sub(self.last) > 150 {
+        // World streaming can delay a game tick while XInput and XR keep
+        // sampling. A fresh, held swim can compute a new preview after a
+        // hitch. A released one still has the 220 ms confirmation deadline.
+        // A 150 ms gap in actual input always invalidates the epoch.
+        let swimming = matches!(input.kind, Kind::Swim { .. }) && input.at > self.last;
+        let in_progress = matches!(self.phase, Aiming { .. } | Closing(_));
+        let same_press = self.swim_press == Some(input.press);
+        let held = input.stick.is_some_and(|[x, y]| x.hypot(y) >= 0.25);
+        let max_gap = match self.phase {
+            Idle if swimming && held => 400,
+            Aiming { .. } if swimming && held && same_press => 400,
+            Aiming { .. } | Closing(_) if swimming && same_press => 219,
+            _ => 150,
+        };
+        if self.epoch != input.epoch || now.saturating_sub(self.last) > max_gap || (in_progress && self.swim_press.is_some() && !same_press)
+        {
             self.phase = Blocked;
         }
         self.epoch = input.epoch;
+        self.last_press = input.press;
         self.last = now;
         let Some(stick) = input.stick.filter(|[x, y]| x.is_finite() && y.is_finite()) else {
             self.phase = Blocked;
@@ -311,8 +388,9 @@ impl Gesture {
             Idle => {
                 let start_aim = if pointing { stick[1] >= 0.65 && stick[0].abs() <= 0.6 } else { mag >= 0.25 };
                 if start_aim {
+                    self.swim_press = matches!(input.kind, Kind::Swim { .. }).then_some(input.press);
                     self.phase = Aiming {
-                        start: now,
+                        start: input.swim.map_or(now, |s| s.start.min(now)),
                         preview: now,
                         previous: stick,
                         kind: input.kind,
@@ -329,15 +407,12 @@ impl Gesture {
                 released,
             } => {
                 if neutral {
-                    let since = *released.get_or_insert(now);
+                    let since = *released.get_or_insert(input.swim.and_then(|s| s.end).unwrap_or(now).min(now));
                     // A quick deliberate point needs two samples. A lone
                     // sample still has the longer accidental-tap guard.
-                    let (minimum, release) = if matches!(kind, Kind::Point { .. }) {
-                        (if *preview > *start { 65 } else { 100 }, 32)
-                    } else {
-                        (80, 45)
-                    };
-                    if since - *start < minimum {
+                    let (minimum, release) =
+                        if matches!(kind, Kind::Point { .. }) { (if *preview > *start { 65 } else { 100 }, 32) } else { (80, 45) };
+                    if since.saturating_sub(*start) < minimum {
                         self.phase = Blocked;
                     } else if now - since >= release {
                         self.phase = Closing(now);
@@ -522,6 +597,97 @@ mod tests {
         assert_eq!(g.advance(260, sample(-0.5), false), Keep);
         assert_eq!(g.advance(280, sample(-0.5), false), Preview([0., -0.5]));
     }
+    fn swim(at: u64, axis: f32) -> Input {
+        Input { kind: Kind::Swim { vertical: axis, dive: true, vertical_only: true }, at, press: 1, ..sample(axis) }
+    }
+
+    fn swim_aim() -> Gesture {
+        let mut g = Gesture::default();
+        assert_eq!(g.advance(0, swim(0, 0.), false), Hide);
+        assert_eq!(g.advance(20, swim(20, 1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(110, swim(110, 1.), false), Preview([0., 1.]));
+        g
+    }
+
+    #[test]
+    fn swim_survives_a_slow_game_frame_with_continuous_controller_updates() {
+        let mut g = swim_aim();
+        assert_eq!(g.advance(300, swim(296, 0.), false), Keep);
+        assert_eq!(g.advance(350, swim(349, 0.), false), CloseEyes);
+        assert_eq!(g.advance(540, swim(538, 0.), true), Commit);
+        assert_eq!(g.advance(550, swim(548, 0.), true), Hide);
+    }
+
+    fn stroke(times: &[u64]) -> (Gesture, Input) {
+        let mut g = Gesture::default();
+        let mut input = Input::default();
+        for (index, &at) in times.iter().enumerate() {
+            let y = if index % 2 == 1 { 1. } else { 0. };
+            input.record(at, Some(([0., y], swim(at, y).kind)));
+            if index == 0 {
+                assert_eq!(g.advance(at, input, false), Hide);
+            }
+        }
+        (g, input)
+    }
+
+    #[test]
+    fn a_swim_completed_between_game_frames_previews_then_commits_once() {
+        let (mut g, i) = stroke(&[0, 35, 169]);
+        let saved = g.for_preview(219, i);
+        assert_eq!(g.advance(219, saved, false), Preview([0., 1.]));
+        let latest = g.for_preview(245, i);
+        assert_eq!(latest.stick, Some([0., 0.]));
+        assert_eq!(g.advance(245, latest, false), CloseEyes);
+        assert_eq!(g.advance(275, latest, true), Commit);
+        assert_eq!(g.advance(298, latest, true), Hide);
+        assert_eq!(g.for_preview(300, i).stick, Some([0., 0.]));
+    }
+
+    #[test]
+    fn do_not_replay_accidental_expired_doubled_or_interrupted_swims() {
+        for times in [&[0, 125, 183][..], &[0, 10, 91], &[0, 10, 100, 114, 204], &[0, 15, 189]] {
+            let (g, i) = stroke(times);
+            assert_eq!(g.for_preview(219, i).stick, Some([0., 0.]));
+        }
+        let (g, mut i) = stroke(&[0, 35, 169]);
+        i.record(180, None);
+        i.record(190, Some(([0., 0.], swim(190, 0.).kind)));
+        assert_eq!(g.for_preview(219, i).stick, Some([0., 0.]));
+    }
+
+    #[test]
+    fn an_intervening_press_cancels_final_validation() {
+        let (_, i) = stroke(&[0, 35, 169]);
+        assert!(i.still_released(i));
+        assert!(!Input { epoch: i.epoch + 1, ..i }.still_released(i));
+        assert!(!Input { press: i.press + 1, ..i }.still_released(i));
+        assert!(!Input { stick: Some([f32::NAN, 0.]), ..i }.still_released(i));
+    }
+
+    #[test]
+    fn a_new_held_swim_rebuilds_its_preview_after_a_game_hitch() {
+        let mut g = Gesture::default();
+        assert_eq!(g.advance(0, swim(0, 0.), false), Hide);
+        assert_eq!(g.advance(238, swim(230, 1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(520, swim(516, 1.), false), Preview([0., 1.]));
+        assert_eq!(g.advance(571, swim(566, 0.), false), Keep);
+        assert_eq!(g.advance(622, swim(615, 0.), false), CloseEyes);
+        assert_eq!(g.advance(655, swim(651, 0.), true), Commit);
+    }
+
+    #[test]
+    fn swim_never_replays_a_stale_cancelled_or_second_flick() {
+        for lost in [swim(168, 0.), Input { epoch: 1, ..swim(355, 0.) }, Input { press: 2, ..swim(355, 0.) }, swim(355, 1.), sample(0.)] {
+            let mut g = swim_aim();
+            assert_eq!(g.advance(120, swim(119, 0.), false), Keep);
+            assert_eq!(g.advance(170, swim(169, 0.), false), CloseEyes);
+            assert_eq!(g.advance(360, lost, true), Hide);
+            assert_eq!(g.advance(375, swim(374, 0.), true), Hide);
+        }
+        assert_eq!(swim_aim().advance(330, swim(329, 0.), true), Hide);
+    }
+
     #[test]
     fn cancel_on_stale_renderer_or_new_push() {
         for push in [0., 1.] {

@@ -124,6 +124,7 @@ mod fight_test;
 mod reload_probe;
 mod reload_reach;
 mod dev_cmd;
+mod comfort_ladder;
 mod comfort_padre;
 mod comfort_ride;
 mod comfort_skip;
@@ -1962,7 +1963,7 @@ mod ladder {
     }
 
     /// The mod's measureModules: the highest top among the ladder's stacked modules standing on its axis.
-    fn measure_modules(ladder: usize, p: [f32; 4], up: [f32; 4]) -> Option<f64> {
+    pub(super) fn measure_modules(ladder: usize, p: [f32; 4], up: [f32; 4]) -> Option<f64> {
         let mut best: Option<f64> = None;
         // SAFETY: the ladder's components, read on the main thread; each live for the calls.
         for &[component, _] in unsafe { crate::anim_lookup::components(ladder) } {
